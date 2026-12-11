@@ -61,6 +61,12 @@ Example:
 - For non-trivial features, maintain `SPEC.md` (problem statement, Jira keys, measurable acceptance criteria, out-of-scope) and `PLAN.md` (ordered `- [ ]` / `- [x]` repo tasks, `## Detours & Side Investigations`, and `## Verification & Evidence` referencing `logs/`) in `~/workspace/<feature-name>/`.
 - When entering an existing feature workspace, read `SPEC.md` and `PLAN.md` first if present. Update checkboxes, active detours, verification measurements, and `workspace.json` `phase` as work progresses.
 
+## Shared Graphify Knowledge Graphs
+
+- Shared base graphs live under `~/workspace/_shared/graphify/<normalized-repo-name>/graphify-out/`.
+- Immediately after cloning a repository into `~/workspace/<feature-name>/<repo-name>/`, seed its local `graphify-out/` from the shared base (if available) via `ws graphify seed <repo-path>` (which copies the base, rewrites `.graphify_root`, and adds `graphify-out/` to `.git/info/exclude`). Never symlink `graphify-out/` across features so `/graphify --update` stays isolated per feature.
+- After building or refreshing a clean base graph on a main/release checkout, promote it with `ws graphify save <repo-path>`.
+
 ## Local test and development logs
 
 - Always store logs for local runs, including unit/integration tests, performance tests, and development environments, under `~/workspace/<feature-name>/logs/`, shared by all repositories in the feature.

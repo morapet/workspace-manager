@@ -11,6 +11,7 @@ Zero-dependency Python 3 terminal UI & CLI for managing feature-scoped multi-rep
 - **Safe cleanup (`[c]` / `[C]` / `ws clean --merged`)** — checks `git status`, stashes, disk usage, and `gh` PR status before deleting anything.
 - **Quick log viewer (`[L]`)** — opens the newest file in `<feature>/logs/` with `less +F`.
 - **Feature Factory (`[F]` / `[m]` / `[M]` / `ws stage`)** — tracks `SPEC.md` (requirements & measurable acceptance criteria) + `PLAN.md` (repo task checklist, detours, verification evidence), renders a live progress bar in the right pane, and launches stage-specific Copilot CLI sessions (`spec` → `plan` → `build` → `verify` → `review`).
+- **Shared Graphify base (`[K]` / `ws graphify`)** — stores one reusable `graphify-out/` per repo under `_shared/graphify/<repo>/` and copies it into new checkouts on `ws new` (rewriting `.graphify_root` + adding `graphify-out/` to `.git/info/exclude`) so `/graphify query` is instant and `/graphify --update` never overwrites other features.
 
 ## Install
 

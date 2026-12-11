@@ -222,6 +222,34 @@ class TestWs(unittest.TestCase):
             self.assertTrue(any("1 branch" in p for p in parts))
             self.assertTrue(any("demo-side-exp" in p for p in parts))
 
+    def test_graphify_save_and_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            src_repo = root / "feat-a" / "task-service"
+            (src_repo / ".git" / "info").mkdir(parents=True)
+            (src_repo / "graphify-out").mkdir()
+            (src_repo / "graphify-out" / "graph.json").write_text('{"nodes": []}', encoding="utf-8")
+            (src_repo / "graphify-out" / ".graphify_root").write_text(str(src_repo), encoding="utf-8")
+
+            key, base_dst = ws.save_graphify_base(src_repo, root=root)
+            self.assertEqual(key, "task-service")
+            self.assertTrue((base_dst / "graph.json").is_file())
+            self.assertFalse((base_dst / ".graphify_root").exists())
+            self.assertIn("graphify-out/", (src_repo / ".git" / "info" / "exclude").read_text())
+
+            dst_repo = root / "feat-b" / "task-service"
+            (dst_repo / ".git" / "info").mkdir(parents=True)
+            ok, _ = ws.seed_graphify_repo(dst_repo, root=root)
+            self.assertTrue(ok)
+            self.assertEqual(
+                (dst_repo / "graphify-out" / ".graphify_root").read_text().strip(),
+                str(dst_repo.resolve()),
+            )
+            self.assertIn("graphify-out/", (dst_repo / ".git" / "info" / "exclude").read_text())
+            # Must not overwrite existing graphify-out without force=True
+            ok2, _ = ws.seed_graphify_repo(dst_repo, root=root)
+            self.assertFalse(ok2)
+
 
 if __name__ == "__main__":
     unittest.main()

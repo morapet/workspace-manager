@@ -628,6 +628,102 @@ def check_cleanup_safety(ws: WorkspaceItem) -> tuple[bool, list[str]]:
     return safe, lines
 
 
+def _ensure_git_exclude(repo_path: Path, pattern: str) -> None:
+    exclude = repo_path / ".git" / "info" / "exclude"
+    if exclude.parent.is_dir():
+        existing_excl = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        if pattern not in existing_excl.splitlines():
+            sep = "" if (not existing_excl or existing_excl.endswith("\n")) else "\n"
+            exclude.write_text(f"{existing_excl}{sep}{pattern}\n", encoding="utf-8")
+
+
+def graphify_store_dir(root: Path | None = None) -> Path:
+    return (root or workspace_root()).resolve() / "_shared" / "graphify"
+
+
+def canonical_repo_key(repo_path: Path, remote_slug: str = "") -> str:
+    return normalize_repo_name(remote_slug) if remote_slug else normalize_repo_name(repo_path.name)
+
+
+def _copy_dir_cow(src: Path, dst: Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    cp_bin = shutil.which("cp")
+    if cp_bin:
+        res = subprocess.run([cp_bin, "-a", "--reflink=auto", str(src), str(dst)], capture_output=True)
+        if res.returncode == 0:
+            return
+    shutil.copytree(src, dst)
+
+
+def save_graphify_base(repo_path: Path, root: Path | None = None) -> tuple[str, Path]:
+    src = repo_path.resolve() / "graphify-out"
+    if not (src / "graph.json").is_file():
+        raise ValueError(f"no graphify-out/graph.json found in {repo_path}")
+    info = inspect_git_repo(repo_path) if (repo_path / ".git").exists() else None
+    key = canonical_repo_key(repo_path, info.remote_slug if info else "")
+    base_dir = graphify_store_dir(root) / key
+    base_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dst = base_dir / ".graphify-out.tmp"
+    final_dst = base_dir / "graphify-out"
+    _copy_dir_cow(src, tmp_dst)
+    (tmp_dst / ".graphify_root").unlink(missing_ok=True)
+    if final_dst.exists():
+        shutil.rmtree(final_dst)
+    tmp_dst.rename(final_dst)
+    _ensure_git_exclude(repo_path, "graphify-out/")
+    return key, final_dst
+
+
+def seed_graphify_repo(
+    repo_path: Path,
+    root: Path | None = None,
+    *,
+    remote_slug: str = "",
+    force: bool = False,
+) -> tuple[bool, str]:
+    key = canonical_repo_key(repo_path, remote_slug)
+    src = graphify_store_dir(root) / key / "graphify-out"
+    if not (src / "graph.json").is_file():
+        return False, f"{repo_path.name}: no shared base for '{key}'"
+    dst = repo_path / "graphify-out"
+    if (dst / "graph.json").is_file() and not force:
+        _ensure_git_exclude(repo_path, "graphify-out/")
+        return False, f"{repo_path.name}: already has graphify-out"
+    _copy_dir_cow(src, dst)
+    (dst / ".graphify_root").write_text(str(repo_path.resolve()), encoding="utf-8")
+    _ensure_git_exclude(repo_path, "graphify-out/")
+    return True, f"{repo_path.name} <- {key}"
+
+
+def seed_graphify_workspace(
+    ws: WorkspaceItem,
+    root: Path | None = None,
+    *,
+    force: bool = False,
+) -> tuple[list[str], list[str]]:
+    seeded: list[str] = []
+    skipped: list[str] = []
+    for repo in ws.repos:
+        ok, msg = seed_graphify_repo(repo.path, root=root, remote_slug=repo.remote_slug, force=force)
+        (seeded if ok else skipped).append(msg)
+    return seeded, skipped
+
+
+def list_graphify_bases(root: Path | None = None) -> list[tuple[str, int, str]]:
+    store = graphify_store_dir(root)
+    if not store.is_dir():
+        return []
+    out: list[tuple[str, int, str]] = []
+    for child in sorted(store.iterdir(), key=lambda p: p.name.lower()):
+        gjson = child / "graphify-out" / "graph.json"
+        if gjson.is_file():
+            sz = dir_size_bytes(child / "graphify-out")
+            dt = datetime.datetime.fromtimestamp(gjson.stat().st_mtime).strftime("%Y-%m-%d")
+            out.append((child.name, sz, dt))
+    return out
+
+
 def create_workspace(
     name: str,
     *,
@@ -648,7 +744,9 @@ def create_workspace(
         dest_name = normalize_repo_name(url)
         dest_path = target / dest_name
         if not dest_path.exists():
-            subprocess.run(["git", "clone", url, str(dest_path)], check=False)
+            res = subprocess.run(["git", "clone", url, str(dest_path)], check=False)
+            if res.returncode == 0 and dest_path.is_dir():
+                seed_graphify_repo(dest_path, root=root, remote_slug=url)
     return target
 
 
@@ -1907,6 +2005,14 @@ class WorkspaceTUI:
                 cur = self.current()
                 if cur:
                     self._open_latest_log(stdscr, cur)
+            elif ch == ord("K"):
+                cur = self.current()
+                if cur:
+                    seeded, skipped = seed_graphify_workspace(cur, root=self.root)
+                    if seeded:
+                        self.status_msg = f"Seeded graphify: {', '.join(seeded)}"
+                    else:
+                        self.status_msg = f"Graphify: {skipped[0] if skipped else 'no repos to seed'}"
             elif ch == ord("d"):
                 self.show_sizes = not self.show_sizes
                 if self.show_sizes:
@@ -2125,7 +2231,7 @@ class WorkspaceTUI:
 SHELL_SNIPPET = """# ws — workspace switcher wrapper
 ws() {
   case "$1" in
-    list|edit|sync|clean|init-feature|stage-prompt|init-shell|-h|--help)
+    list|edit|sync|clean|init-feature|stage-prompt|graphify|init-shell|-h|--help)
       ws-cli "$@"
       return $?
       ;;
@@ -2186,6 +2292,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_initf = sub.add_parser("init-feature", help="Scaffold SPEC.md & PLAN.md in a workspace")
     p_initf.add_argument("query")
+
+    p_gr = sub.add_parser("graphify", help="Manage shared base graphify graphs (_shared/graphify)")
+    gr_sub = p_gr.add_subparsers(dest="gr_cmd", required=True)
+    gr_sub.add_parser("list", help="List shared base graphify graphs")
+    p_gr_save = gr_sub.add_parser("save", help="Save a repo's graphify-out/ as the shared base")
+    p_gr_save.add_argument("repo_path")
+    p_gr_seed = gr_sub.add_parser("seed", help="Seed graphify-out/ into a workspace or repo from shared base")
+    p_gr_seed.add_argument("target")
+    p_gr_seed.add_argument("--force", action="store_true", help="Overwrite existing graphify-out/")
 
     p_sync = sub.add_parser("sync", help="Sync GitHub PR URLs and merge states into workspace.json")
     p_sync.add_argument("name", nargs="?", default=None, help="Optional single workspace name")
@@ -2263,6 +2378,46 @@ def main(argv: list[str] | None = None) -> int:
             st_summary = ", ".join(f"{resolve_pr_link(u, [])[0]}:{pr_states.get(u, '?')}" for u in prs) or "-"
             print(f"{name:<34} {STATE_BADGE.get(new_st, 'UNTR'):<4} {st_summary}")
         return 0
+
+    if args.cmd == "graphify":
+        if args.gr_cmd == "list":
+            bases = list_graphify_bases(root)
+            if not bases:
+                print(f"No shared graphify bases in {graphify_store_dir(root)}")
+                return 0
+            print(f"{'REPO':<28} {'SIZE':>8}  UPDATED")
+            print("-" * 50)
+            for name, sz, dt in bases:
+                print(f"{name:<28} {format_size(sz):>8}  {dt}")
+            return 0
+        if args.gr_cmd == "save":
+            try:
+                key, dst = save_graphify_base(Path(args.repo_path).expanduser(), root=root)
+            except ValueError as exc:
+                sys.stderr.write(f"ws graphify save: {exc}\n")
+                return 1
+            print(f"Saved shared graphify base '{key}' -> {dst}")
+            return 0
+        if args.gr_cmd == "seed":
+            tpath = Path(args.target).expanduser()
+            if tpath.is_dir() and (tpath / ".git").exists():
+                info = inspect_git_repo(tpath)
+                ok, msg = seed_graphify_repo(tpath, root=root, remote_slug=info.remote_slug, force=args.force)
+                print(("Seeded: " if ok else "Skipped: ") + msg)
+                return 0 if ok else 1
+            items = scan_workspaces(root)
+            q = args.target.lower()
+            matches = [w for w in items if w.name.lower() == q] or [w for w in items if q in w.name.lower()]
+            if len(matches) != 1:
+                msg = f"no workspace matching '{args.target}'" if not matches else f"ambiguous: {', '.join(m.name for m in matches[:6])}"
+                sys.stderr.write(f"ws graphify seed: {msg}\n")
+                return 1
+            seeded, skipped = seed_graphify_workspace(matches[0], root=root, force=args.force)
+            for m in seeded:
+                print(f"Seeded:  {m}")
+            for m in skipped:
+                print(f"Skipped: {m}")
+            return 0
 
     if args.cmd == "stage-prompt":
         sys.stdout.write(FACTORY_PROMPTS[args.phase] + "\n")

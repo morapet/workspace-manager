@@ -936,6 +936,7 @@ class WorkspaceTUI:
         self.show_non_repo_dirs = False
         self.show_sizes = False
         self.size_cache: dict[str, int] = {}
+        self.marked: set[str] = set()
         self.sessions_by_ws: dict[str, list[tuple[str, str, str]]] = {}
         self.status_msg = ""
         self.chosen_path: Path | None = None
@@ -1142,6 +1143,124 @@ class WorkspaceTUI:
         finally:
             curses.curs_set(0)
 
+    def _modal_delete(self, stdscr: Any, targets: list[WorkspaceItem]) -> int:
+        if not targets:
+            return 0
+        all_merged = all(w.state == "merged" for w in targets)
+        if not all_merged and len(targets) == 1:
+            if self._modal_clean(stdscr, targets[0]):
+                self.marked.discard(targets[0].name)
+                self.size_cache.pop(targets[0].name, None)
+                return 1
+            return 0
+
+        lines: list[str] = []
+        any_warn = False
+        for w in targets:
+            dirty_s = " [DIRTY]" if w.is_dirty else ""
+            if w.is_dirty or w.state != "merged":
+                any_warn = True
+            lines.append(f"  - {w.name}  ({w.state}){dirty_s}")
+
+        if all_merged:
+            title = (
+                f" Delete merged workspace: {targets[0].name} "
+                if len(targets) == 1
+                else f" Delete {len(targets)} merged workspaces "
+            )
+            hdr_attr = (curses.color_pair(5 if any_warn else 1)) | curses.A_BOLD
+            while True:
+                h, w = stdscr.getmaxyx()
+                box_w = min(w - 4, 76)
+                max_lines = min(len(lines), max(3, h - 10))
+                box_h = max_lines + 7
+                top = max(1, (h - box_h) // 2)
+                left = max(1, (w - box_w) // 2)
+
+                win = curses.newwin(box_h, box_w, top, left)
+                win.keypad(True)
+                win.erase()
+                win.box()
+                _safe_addnstr(win, 0, 2, title, box_w - 4, hdr_attr)
+                for i, ln in enumerate(lines[:max_lines]):
+                    _safe_addnstr(win, 2 + i, 2, ln, box_w - 4)
+                if len(lines) > max_lines:
+                    _safe_addnstr(win, 2 + max_lines, 2, f"  ... +{len(lines) - max_lines} more", box_w - 4, curses.A_DIM)
+                _safe_addnstr(
+                    win,
+                    box_h - 2,
+                    2,
+                    f"Delete {len(targets)} merged workspace{'s' if len(targets) != 1 else ''}? [y/N]",
+                    box_w - 4,
+                    curses.A_BOLD,
+                )
+                win.refresh()
+
+                ch = win.getch()
+                if ch in (ord("y"), ord("Y")):
+                    deleted = 0
+                    for ws in targets:
+                        target = validate_feature_name(ws.name, root=self.root)
+                        shutil.rmtree(target)
+                        self.marked.discard(ws.name)
+                        self.size_cache.pop(ws.name, None)
+                        deleted += 1
+                    return deleted
+                elif ch in (ord("n"), ord("N"), 27, 10, 13, curses.KEY_ENTER, ord("q")):
+                    return 0
+
+        # Multi-select containing non-merged workspace(s): require typing DELETE
+        typed = ""
+        curses.curs_set(1)
+        try:
+            while True:
+                h, w = stdscr.getmaxyx()
+                box_w = min(w - 4, 78)
+                max_lines = min(len(lines), max(3, h - 11))
+                box_h = max_lines + 8
+                top = max(1, (h - box_h) // 2)
+                left = max(1, (w - box_w) // 2)
+
+                win = curses.newwin(box_h, box_w, top, left)
+                win.keypad(True)
+                win.erase()
+                win.box()
+                _safe_addnstr(
+                    win,
+                    0,
+                    2,
+                    f" WARNING: Delete {len(targets)} workspaces (includes non-merged) ",
+                    box_w - 4,
+                    curses.color_pair(5) | curses.A_BOLD,
+                )
+                for i, ln in enumerate(lines[:max_lines]):
+                    _safe_addnstr(win, 2 + i, 2, ln, box_w - 4)
+                prompt_y = 3 + max_lines
+                _safe_addnstr(win, prompt_y, 2, "Type 'DELETE' + Enter to confirm (Esc to cancel):", box_w - 4, curses.A_BOLD)
+                _safe_addnstr(win, prompt_y + 1, 3, typed.ljust(box_w - 6), box_w - 6, curses.A_REVERSE)
+                win.refresh()
+
+                ch = win.getch()
+                if ch == 27:
+                    return 0
+                elif ch in (10, 13, curses.KEY_ENTER):
+                    if typed == "DELETE":
+                        deleted = 0
+                        for ws in targets:
+                            target = validate_feature_name(ws.name, root=self.root)
+                            shutil.rmtree(target)
+                            self.marked.discard(ws.name)
+                            self.size_cache.pop(ws.name, None)
+                            deleted += 1
+                        return deleted
+                    return 0
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    typed = typed[:-1]
+                elif 32 <= ch <= 126:
+                    typed += chr(ch)
+        finally:
+            curses.curs_set(0)
+
     def _draw(self, stdscr: Any) -> None:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
@@ -1198,7 +1317,8 @@ class WorkspaceTUI:
                     break
                 ws = self.filtered[idx]
                 is_sel = idx == self.selected
-                prefix = "> " if is_sel else "  "
+                is_marked = ws.name in self.marked
+                prefix = (">+" if is_marked else "> ") if is_sel else (" +" if is_marked else "  ")
                 disp_name = ws.name if len(ws.name) <= name_w else ws.name[: name_w - 2] + ".."
                 owner_b = OWNER_BADGE.get(ws.created_by, "--")
                 state_b = STATE_BADGE.get(ws.state, "UNTR")
@@ -1208,6 +1328,8 @@ class WorkspaceTUI:
                     row_attr = curses.color_pair(7) | curses.A_BOLD
                 elif is_sel:
                     row_attr = curses.A_REVERSE | curses.A_DIM
+                elif is_marked:
+                    row_attr = curses.color_pair(3) | curses.A_BOLD
                 else:
                     row_attr = 0
 
@@ -1216,7 +1338,7 @@ class WorkspaceTUI:
                 if is_sel:
                     _safe_addnstr(stdscr, y, 0, (line_left + state_b + dirty_mark + size_col).ljust(left_w), left_w, row_attr)
                 else:
-                    _safe_addnstr(stdscr, y, 0, line_left, left_w, 0)
+                    _safe_addnstr(stdscr, y, 0, line_left, left_w, row_attr)
                     _safe_addnstr(stdscr, y, len(line_left), state_b, 4, self._state_attr(ws.state))
                     if ws.is_dirty:
                         _safe_addnstr(stdscr, y, len(line_left) + 4, "*", 1, curses.color_pair(5) | curses.A_BOLD)
@@ -1416,7 +1538,7 @@ class WorkspaceTUI:
         _safe_addnstr(stdscr, h - 2, 0, "─" * w, w, curses.A_DIM)
         if self.status_msg:
             _safe_addnstr(stdscr, h - 2, 2, f" {self.status_msg} ", w - 4, curses.color_pair(3))
-        keys = " [Enter] cd [Tab] pane [F] factory [m/M] plan/spec [u] sync [L] log [d] size [n/e] edit [c/C] clean [q] quit "
+        keys = " [Enter] cd [Tab] pane [F] factory [m/M] plan/spec [u] sync [L] log [Shift+↑↓/Spc] sel [Del] rm [q] quit "
         _safe_addnstr(stdscr, h - 1, 0, keys, w, curses.A_REVERSE)
         stdscr.refresh()
         self._prev_osc8_spans = emit_osc8_links(osc8_links, self._prev_osc8_spans)
@@ -1559,11 +1681,7 @@ class WorkspaceTUI:
         self._draw(stdscr)
         total_b = sum(max(0, self._get_size(w)) for w in merged)
 
-        deleted = 0
-        for ws in merged:
-            if self._modal_clean(stdscr, ws):
-                deleted += 1
-                self.size_cache.pop(ws.name, None)
+        deleted = self._modal_delete(stdscr, merged)
         if deleted:
             self.reload()
             self.status_msg = f"Cleaned {deleted}/{len(merged)} merged workspaces (pool was {format_size(total_b)})."
@@ -1704,10 +1822,40 @@ class WorkspaceTUI:
             elif ch == ord("C"):
                 self._modal_batch_clean_merged(stdscr)
             elif ch == 27:
-                if self.pane == "detail":
+                if self.marked:
+                    self.marked.clear()
+                    self.status_msg = "Selection cleared."
+                elif self.pane == "detail":
                     self.pane = "list"
                 else:
                     return None
+            elif ch == curses.KEY_SF:  # Shift+Down: multi-select downward
+                if self.pane == "list" and self.filtered:
+                    self.marked.add(self.filtered[self.selected].name)
+                    self.selected = min(len(self.filtered) - 1, self.selected + 1)
+                    self.marked.add(self.filtered[self.selected].name)
+                    self.detail_selected = 0
+                    self.detail_scroll = 0
+                    self.status_msg = f"{len(self.marked)} selected (Del to remove, Esc to clear)"
+            elif ch == curses.KEY_SR:  # Shift+Up: multi-select upward
+                if self.pane == "list" and self.filtered:
+                    self.marked.add(self.filtered[self.selected].name)
+                    self.selected = max(0, self.selected - 1)
+                    self.marked.add(self.filtered[self.selected].name)
+                    self.detail_selected = 0
+                    self.detail_scroll = 0
+                    self.status_msg = f"{len(self.marked)} selected (Del to remove, Esc to clear)"
+            elif ch == ord(" "):  # Space: toggle multi-select
+                if self.pane == "list" and self.filtered:
+                    nm = self.filtered[self.selected].name
+                    if nm in self.marked:
+                        self.marked.remove(nm)
+                    else:
+                        self.marked.add(nm)
+                    self.selected = min(len(self.filtered) - 1, self.selected + 1)
+                    self.detail_selected = 0
+                    self.detail_scroll = 0
+                    self.status_msg = f"{len(self.marked)} selected" if self.marked else "Selection cleared."
             elif ch in (9, curses.KEY_BTAB):
                 cur = self.current()
                 if self.pane == "list" and cur is not None:
@@ -1874,15 +2022,19 @@ class WorkspaceTUI:
                         self.status_msg = f"Created {new_path.name}"
                     except ValueError as exc:
                         self.status_msg = f"Error: {exc}"
-            elif ch == ord("c"):
-                cur = self.current()
-                if cur:
-                    deleted = self._modal_clean(stdscr, cur)
+            elif ch in (ord("c"), curses.KEY_DC):
+                if self.marked:
+                    targets = [w for w in self.filtered if w.name in self.marked]
+                else:
+                    cur = self.current()
+                    targets = [cur] if cur else []
+                if targets:
+                    deleted = self._modal_delete(stdscr, targets)
                     if deleted:
                         self.reload()
-                        self.status_msg = f"Deleted {cur.name}"
+                        self.status_msg = f"Deleted {deleted} workspace{'s' if deleted != 1 else ''}."
                     else:
-                        self.status_msg = "Cleanup cancelled."
+                        self.status_msg = "Deletion cancelled."
 
 
 SHELL_SNIPPET = """# ws — workspace switcher wrapper

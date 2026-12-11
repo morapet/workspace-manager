@@ -705,6 +705,9 @@ def seed_graphify_workspace(
     seeded: list[str] = []
     skipped: list[str] = []
     for repo in ws.repos:
+        if repo.branch == "gh-pages" or repo.name == "gh-pages":
+            skipped.append(f"{repo.name}: skipped gh-pages")
+            continue
         ok, msg = seed_graphify_repo(repo.path, root=root, remote_slug=repo.remote_slug, force=force)
         (seeded if ok else skipped).append(msg)
     return seeded, skipped

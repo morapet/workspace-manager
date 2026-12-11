@@ -128,6 +128,7 @@ class RepoInfo:
     remote_slug: str = ""
     remote_host: str = ""
     extra_branches: list[str] = field(default_factory=list)
+    has_graphify: bool = False
 
 
 @dataclass
@@ -166,6 +167,10 @@ class WorkspaceItem:
     @property
     def is_dirty(self) -> bool:
         return any(r.dirty > 0 for r in self.repos)
+
+    @property
+    def has_graphify(self) -> bool:
+        return any(r.has_graphify for r in self.repos)
 
     @property
     def total_dirty(self) -> int:
@@ -243,6 +248,7 @@ def inspect_git_repo(repo_path: Path) -> RepoInfo:
         remote_slug=slug,
         remote_host=host,
         extra_branches=extra_branches,
+        has_graphify=(repo_path / "graphify-out" / "graph.json").is_file(),
     )
 
 
@@ -1104,6 +1110,7 @@ class WorkspaceTUI:
         self.marked: set[str] = set()
         self.sessions_by_ws: dict[str, list[tuple[str, str, str]]] = {}
         self.session_forks: dict[str, int] = {}
+        self.graphify_bases: list[tuple[str, int, str]] = []
         self.status_msg = ""
         self.chosen_path: Path | None = None
         self._prev_osc8_spans: list[tuple[int, int, int]] = []
@@ -1112,6 +1119,7 @@ class WorkspaceTUI:
         self.all_items = scan_workspaces(self.root)
         self.sessions_by_ws = load_recent_sessions(self.root)
         self.session_forks = load_session_forks(self.sessions_by_ws)
+        self.graphify_bases = list_graphify_bases(self.root)
         self.apply_filter(keep_name=keep_name)
 
     def _get_size(self, ws: WorkspaceItem) -> int:
@@ -1481,13 +1489,14 @@ class WorkspaceTUI:
         _safe_addnstr(stdscr, 2, 0, "─" * w, w, curses.A_DIM)
 
         body_top = 3
-        body_h = h - 5  # reserve 2 bottom lines (status + keybar)
+        show_graph_pane = h >= 14
+        body_h = h - (7 if show_graph_pane else 5)  # reserve bottom bars (+ optional 2-line graphify pane)
         split = w >= 74
         left_w = max(34, int(w * 0.44)) if split else w
 
         # List column header
         size_hdr = "  SIZE" if self.show_sizes else ""
-        hdr_pad = 19 if self.show_sizes else 13
+        hdr_pad = 20 if self.show_sizes else 14
         _safe_addnstr(stdscr, body_top, 1, "NAME".ljust(max(10, left_w - hdr_pad)) + "BY STATE" + size_hdr, left_w - 1, curses.A_DIM | curses.A_BOLD)
         list_top = body_top + 1
         list_h = max(1, body_h - 1)
@@ -1500,7 +1509,7 @@ class WorkspaceTUI:
         if not self.filtered:
             _safe_addnstr(stdscr, list_top + 1, 2, "(no matching workspaces)", left_w - 3, curses.A_DIM)
         else:
-            name_w = max(10, left_w - (21 if self.show_sizes else 15))
+            name_w = max(10, left_w - (22 if self.show_sizes else 16))
             for row in range(list_h):
                 idx = self.scroll + row
                 if idx >= len(self.filtered):
@@ -1513,6 +1522,7 @@ class WorkspaceTUI:
                 owner_b = OWNER_BADGE.get(ws.created_by, "--")
                 state_b = STATE_BADGE.get(ws.state, "UNTR")
                 dirty_mark = "*" if ws.is_dirty else " "
+                graph_mark = "+" if ws.has_graphify else " "
                 size_col = f" {format_size(self.size_cache.get(ws.name, -1)):>5}" if self.show_sizes else ""
                 if is_sel and self.pane == "list":
                     row_attr = curses.color_pair(7) | curses.A_BOLD
@@ -1526,14 +1536,16 @@ class WorkspaceTUI:
                 y = list_top + row
                 line_left = f"{prefix}{disp_name.ljust(name_w)} {owner_b} "
                 if is_sel:
-                    _safe_addnstr(stdscr, y, 0, (line_left + state_b + dirty_mark + size_col).ljust(left_w), left_w, row_attr)
+                    _safe_addnstr(stdscr, y, 0, (line_left + state_b + dirty_mark + graph_mark + size_col).ljust(left_w), left_w, row_attr)
                 else:
                     _safe_addnstr(stdscr, y, 0, line_left, left_w, row_attr)
                     _safe_addnstr(stdscr, y, len(line_left), state_b, 4, self._state_attr(ws.state))
                     if ws.is_dirty:
                         _safe_addnstr(stdscr, y, len(line_left) + 4, "*", 1, curses.color_pair(5) | curses.A_BOLD)
+                    if ws.has_graphify:
+                        _safe_addnstr(stdscr, y, len(line_left) + 5, "+", 1, curses.color_pair(1) | curses.A_BOLD)
                     if size_col:
-                        _safe_addnstr(stdscr, y, len(line_left) + 5, size_col, len(size_col), curses.A_DIM)
+                        _safe_addnstr(stdscr, y, len(line_left) + 6, size_col, len(size_col), curses.A_DIM)
 
         # Right detail pane
         osc8_links: list[tuple[int, int, str, str]] = []
@@ -1683,6 +1695,7 @@ class WorkspaceTUI:
                     max_st_w = max((len(p[2]) for prs in repo_prs_map.values() for p in prs), default=0)
                     pr_col_w = (max_num_w + (1 + max_st_w if max_st_w else 0)) if has_any_pr else 0
 
+                    repo_graph_set = {r.path for r in ws.repos if r.has_graphify}
                     for r_off in range(avail_h):
                         r_idx = self.detail_scroll + r_off
                         if r_idx >= len(rows):
@@ -1694,7 +1707,8 @@ class WorkspaceTUI:
                             _safe_addnstr(stdscr, row_y, rx, text, rw, hdr_attr)
                         else:
                             is_dsel = self.pane == "detail" and sel_idx == self.detail_selected
-                            prefix = " > " if is_dsel else " • "
+                            has_g = isinstance(t_path, Path) and t_path in repo_graph_set
+                            prefix = (">+ " if has_g else " > ") if is_dsel else (" + " if has_g else " • ")
                             r_prs = repo_prs_map.get(t_path, []) if t_path else []
                             reserve = (pr_col_w + 2) if (r_prs and pr_col_w < rw - 12) else 0
                             left_budget = max(10, rw - reserve)
@@ -1706,7 +1720,11 @@ class WorkspaceTUI:
                                 _safe_addnstr(stdscr, row_y, rx, left_text.ljust(rw), rw, curses.color_pair(7) | curses.A_BOLD)
                             else:
                                 attr = curses.color_pair(5) if is_dirty else 0
-                                _safe_addnstr(stdscr, row_y, rx, left_text, left_budget, attr)
+                                if has_g:
+                                    _safe_addnstr(stdscr, row_y, rx, " + ", 3, curses.color_pair(1) | curses.A_BOLD)
+                                    _safe_addnstr(stdscr, row_y, rx + 3, left_text[3:], max(0, left_budget - 3), attr)
+                                else:
+                                    _safe_addnstr(stdscr, row_y, rx, left_text, left_budget, attr)
 
                             if r_prs and pr_col_w and pr_col_w < rw - 12:
                                 # Pick primary PR (prefer OPEN > DRAFT > MERGED > first)
@@ -1729,6 +1747,31 @@ class WorkspaceTUI:
                                         else curses.A_DIM
                                     )
                                     _safe_addnstr(stdscr, row_y, st_x, st.ljust(max_st_w), max_st_w, st_attr)
+
+        # Bottom Graphify bases strip (when terminal tall enough)
+        if show_graph_pane:
+            gy = h - 4
+            _safe_addnstr(stdscr, gy, 0, "─" * w, w, curses.A_DIM)
+            _safe_addnstr(stdscr, gy, 2, " Graphify bases (_shared/graphify) · [K] seed ", w - 4, curses.color_pair(1) | curses.A_BOLD)
+            if not self.graphify_bases:
+                _safe_addnstr(stdscr, gy + 1, 2, "(none — run 'ws graphify save <repo>')", w - 4, curses.A_DIM)
+            else:
+                cx = 2
+                for idx_b, (bname, bsz, _bdt) in enumerate(self.graphify_bases):
+                    sep = "  " if idx_b > 0 else ""
+                    sz_txt = f" ({format_size(bsz)})"
+                    need = len(sep) + 1 + len(bname) + len(sz_txt)
+                    if cx + need >= w - 1:
+                        break
+                    if sep:
+                        _safe_addnstr(stdscr, gy + 1, cx, sep, w - cx)
+                        cx += len(sep)
+                    _safe_addnstr(stdscr, gy + 1, cx, "+", 1, curses.color_pair(1) | curses.A_BOLD)
+                    cx += 1
+                    _safe_addnstr(stdscr, gy + 1, cx, bname, w - cx, 0)
+                    cx += len(bname)
+                    _safe_addnstr(stdscr, gy + 1, cx, sz_txt, w - cx, curses.A_DIM)
+                    cx += len(sz_txt)
 
         # Bottom status + keybar
         _safe_addnstr(stdscr, h - 2, 0, "─" * w, w, curses.A_DIM)
@@ -2013,6 +2056,7 @@ class WorkspaceTUI:
                 if cur:
                     seeded, skipped = seed_graphify_workspace(cur, root=self.root)
                     if seeded:
+                        self.reload(keep_name=cur.name)
                         self.status_msg = f"Seeded graphify: {', '.join(seeded)}"
                     else:
                         self.status_msg = f"Graphify: {skipped[0] if skipped else 'no repos to seed'}"

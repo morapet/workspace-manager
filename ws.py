@@ -992,6 +992,29 @@ class WorkspaceTUI:
             return self.filtered[self.selected]
         return None
 
+    def _shift_select(self, delta: int) -> None:
+        if not self.filtered:
+            return
+        idx = self.selected
+        nxt = max(0, min(len(self.filtered) - 1, idx + delta))
+        cur_name = self.filtered[idx].name
+        nxt_name = self.filtered[nxt].name
+        if nxt == idx:
+            if cur_name in self.marked:
+                self.marked.discard(cur_name)
+            else:
+                self.marked.add(cur_name)
+        elif cur_name in self.marked and nxt_name in self.marked:
+            self.marked.discard(cur_name)
+            self.selected = nxt
+        else:
+            self.marked.add(cur_name)
+            self.marked.add(nxt_name)
+            self.selected = nxt
+        self.detail_selected = 0
+        self.detail_scroll = 0
+        self.status_msg = f"{len(self.marked)} selected (Del to remove, Esc to clear)" if self.marked else "Selection cleared."
+
     def _init_colors(self) -> None:
         curses.start_color()
         curses.use_default_colors()
@@ -1829,22 +1852,12 @@ class WorkspaceTUI:
                     self.pane = "list"
                 else:
                     return None
-            elif ch == curses.KEY_SF:  # Shift+Down: multi-select downward
+            elif ch == curses.KEY_SF:  # Shift+Down: multi-select / unselect downward
                 if self.pane == "list" and self.filtered:
-                    self.marked.add(self.filtered[self.selected].name)
-                    self.selected = min(len(self.filtered) - 1, self.selected + 1)
-                    self.marked.add(self.filtered[self.selected].name)
-                    self.detail_selected = 0
-                    self.detail_scroll = 0
-                    self.status_msg = f"{len(self.marked)} selected (Del to remove, Esc to clear)"
-            elif ch == curses.KEY_SR:  # Shift+Up: multi-select upward
+                    self._shift_select(1)
+            elif ch == curses.KEY_SR:  # Shift+Up: multi-select / unselect upward
                 if self.pane == "list" and self.filtered:
-                    self.marked.add(self.filtered[self.selected].name)
-                    self.selected = max(0, self.selected - 1)
-                    self.marked.add(self.filtered[self.selected].name)
-                    self.detail_selected = 0
-                    self.detail_scroll = 0
-                    self.status_msg = f"{len(self.marked)} selected (Del to remove, Esc to clear)"
+                    self._shift_select(-1)
             elif ch == ord(" "):  # Space: toggle multi-select
                 if self.pane == "list" and self.filtered:
                     nm = self.filtered[self.selected].name

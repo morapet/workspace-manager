@@ -178,6 +178,23 @@ class TestWs(unittest.TestCase):
             self.assertIsNone(ws.detect_current_workspace(root, root))
             self.assertIsNone(ws.detect_current_workspace(root, Path(tmp)))
 
+    def test_shift_select_and_unselect(self):
+        app = ws.WorkspaceTUI(Path("/tmp"))
+        app.filtered = [
+            ws.WorkspaceItem(name=f"w{i}", path=Path(f"/tmp/w{i}"), kind="feature") for i in range(4)
+        ]
+        app.selected = 0
+        app._shift_select(1)  # 0 -> 1, marks w0, w1
+        self.assertEqual((app.selected, app.marked), (1, {"w0", "w1"}))
+        app._shift_select(1)  # 1 -> 2, marks w2
+        self.assertEqual((app.selected, app.marked), (2, {"w0", "w1", "w2"}))
+        app._shift_select(-1)  # reverse 2 -> 1, unmarks w2
+        self.assertEqual((app.selected, app.marked), (1, {"w0", "w1"}))
+        app._shift_select(-1)  # reverse 1 -> 0, unmarks w1
+        self.assertEqual((app.selected, app.marked), (0, {"w0"}))
+        app._shift_select(-1)  # at boundary 0, toggles w0 off
+        self.assertEqual((app.selected, app.marked), (0, set()))
+
 
 if __name__ == "__main__":
     unittest.main()

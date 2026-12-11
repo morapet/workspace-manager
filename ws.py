@@ -59,13 +59,14 @@ OWNERS = ("human", "ai", "unknown")
 EDITABLE_OWNERS = ("human", "ai")
 
 STATE_BADGE = {
-    "active": "ACTV",
-    "review": "REVW",
-    "paused": "PAUS",
-    "merged": "MERG",
-    "archive": "ARCH",
-    "untracked": "UNTR",
+    "active": "active",
+    "review": "review",
+    "paused": "paused",
+    "merged": "merged",
+    "archive": "archive",
+    "untracked": "untracked",
 }
+STATE_COL_W = 9
 STATE_ORDER = {
     "active": 0,
     "review": 1,
@@ -1496,8 +1497,8 @@ class WorkspaceTUI:
 
         # List column header
         size_hdr = "  SIZE" if self.show_sizes else ""
-        hdr_pad = 20 if self.show_sizes else 14
-        _safe_addnstr(stdscr, body_top, 1, "NAME".ljust(max(10, left_w - hdr_pad)) + "BY STATE" + size_hdr, left_w - 1, curses.A_DIM | curses.A_BOLD)
+        hdr_pad = 25 if self.show_sizes else 19
+        _safe_addnstr(stdscr, body_top, 1, "NAME".ljust(max(10, left_w - hdr_pad)) + "BY " + "STATE".ljust(STATE_COL_W) + size_hdr, left_w - 1, curses.A_DIM | curses.A_BOLD)
         list_top = body_top + 1
         list_h = max(1, body_h - 1)
 
@@ -1509,7 +1510,7 @@ class WorkspaceTUI:
         if not self.filtered:
             _safe_addnstr(stdscr, list_top + 1, 2, "(no matching workspaces)", left_w - 3, curses.A_DIM)
         else:
-            name_w = max(10, left_w - (22 if self.show_sizes else 16))
+            name_w = max(10, left_w - (27 if self.show_sizes else 21))
             for row in range(list_h):
                 idx = self.scroll + row
                 if idx >= len(self.filtered):
@@ -1520,7 +1521,7 @@ class WorkspaceTUI:
                 prefix = (">+" if is_marked else "> ") if is_sel else (" +" if is_marked else "  ")
                 disp_name = ws.name if len(ws.name) <= name_w else ws.name[: name_w - 2] + ".."
                 owner_b = OWNER_BADGE.get(ws.created_by, "--")
-                state_b = STATE_BADGE.get(ws.state, "UNTR")
+                state_b = STATE_BADGE.get(ws.state, "untracked").ljust(STATE_COL_W)
                 dirty_mark = "*" if ws.is_dirty else " "
                 graph_mark = "+" if ws.has_graphify else " "
                 size_col = f" {format_size(self.size_cache.get(ws.name, -1)):>5}" if self.show_sizes else ""
@@ -1539,13 +1540,13 @@ class WorkspaceTUI:
                     _safe_addnstr(stdscr, y, 0, (line_left + state_b + dirty_mark + graph_mark + size_col).ljust(left_w), left_w, row_attr)
                 else:
                     _safe_addnstr(stdscr, y, 0, line_left, left_w, row_attr)
-                    _safe_addnstr(stdscr, y, len(line_left), state_b, 4, self._state_attr(ws.state))
+                    _safe_addnstr(stdscr, y, len(line_left), state_b, STATE_COL_W, self._state_attr(ws.state))
                     if ws.is_dirty:
-                        _safe_addnstr(stdscr, y, len(line_left) + 4, "*", 1, curses.color_pair(5) | curses.A_BOLD)
+                        _safe_addnstr(stdscr, y, len(line_left) + STATE_COL_W, "*", 1, curses.color_pair(5) | curses.A_BOLD)
                     if ws.has_graphify:
-                        _safe_addnstr(stdscr, y, len(line_left) + 5, "+", 1, curses.color_pair(1) | curses.A_BOLD)
+                        _safe_addnstr(stdscr, y, len(line_left) + STATE_COL_W + 1, "+", 1, curses.color_pair(1) | curses.A_BOLD)
                     if size_col:
-                        _safe_addnstr(stdscr, y, len(line_left) + 6, size_col, len(size_col), curses.A_DIM)
+                        _safe_addnstr(stdscr, y, len(line_left) + STATE_COL_W + 2, size_col, len(size_col), curses.A_DIM)
 
         # Right detail pane
         osc8_links: list[tuple[int, int, str, str]] = []
@@ -2408,7 +2409,7 @@ def main(argv: list[str] | None = None) -> int:
             sz_col = f" {format_size(sizes.get(w.name, -1)):>6}" if args.size else ""
             print(
                 f"{w.name:<34} {OWNER_BADGE.get(w.created_by, '--'):<2} "
-                f"{STATE_BADGE.get(w.state, 'UNTR'):<4} {dirty:<3}{sz_col} {w.display_date:<10} {w.description}"
+                f"{STATE_BADGE.get(w.state, 'untracked'):<9} {dirty:<3}{sz_col} {w.display_date:<10} {w.description}"
             )
         return 0
 
@@ -2423,7 +2424,7 @@ def main(argv: list[str] | None = None) -> int:
             results = list(pool.map(lambda w: (w.name, *sync_workspace_prs(w)), items))
         for name, prs, pr_states, new_st in results:
             st_summary = ", ".join(f"{resolve_pr_link(u, [])[0]}:{pr_states.get(u, '?')}" for u in prs) or "-"
-            print(f"{name:<34} {STATE_BADGE.get(new_st, 'UNTR'):<4} {st_summary}")
+            print(f"{name:<34} {STATE_BADGE.get(new_st, 'untracked'):<9} {st_summary}")
         return 0
 
     if args.cmd == "graphify":

@@ -250,6 +250,52 @@ class TestWs(unittest.TestCase):
             ok2, _ = ws.seed_graphify_repo(dst_repo, root=root)
             self.assertFalse(ok2)
 
+    def test_archive_and_delete_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            feat = root / "old-feat"
+            (feat / "task-service" / ".git").mkdir(parents=True)
+            (feat / "task-service" / "Main.java").write_text("class Main {}", encoding="utf-8")
+            (feat / "logs").mkdir()
+            (feat / "logs" / "run.log").write_text("log data", encoding="utf-8")
+            (feat / "docs").mkdir()
+            (feat / "docs" / "design.md").write_text("# Design\n", encoding="utf-8")
+            (feat / "workspace.json").write_text('{"state": "merged", "description": "Done"}\n', encoding="utf-8")
+            (feat / "SPEC.md").write_text("# Spec\n", encoding="utf-8")
+            (feat / "PLAN.md").write_text("# Plan\n- [x] Done\n", encoding="utf-8")
+            (feat / "notes.txt").write_text("my notes\n", encoding="utf-8")
+
+            arch_dir, count = ws.archive_and_delete_workspace("old-feat", root=root)
+            self.assertFalse(feat.exists())
+            self.assertIsNotNone(arch_dir)
+            self.assertEqual(count, 5)
+            self.assertTrue((arch_dir / "workspace.json").is_file())
+            self.assertTrue((arch_dir / "SPEC.md").is_file())
+            self.assertTrue((arch_dir / "PLAN.md").is_file())
+            self.assertTrue((arch_dir / "notes.txt").is_file())
+            self.assertTrue((arch_dir / "docs" / "design.md").is_file())
+            self.assertFalse((arch_dir / "task-service").exists())
+            self.assertFalse((arch_dir / "logs").exists())
+            archived_mf = json.loads((arch_dir / "workspace.json").read_text(encoding="utf-8"))
+            self.assertEqual(archived_mf["state"], "archived")
+            self.assertEqual(archived_mf["final_state"], "merged")
+            self.assertIn("archived_at", archived_mf)
+
+            # Archived workspace is discovered by scan_workspaces, hidden by default in TUI, shown with show_archived=True
+            scanned = ws.scan_workspaces(root)
+            self.assertEqual(len(scanned), 1)
+            self.assertEqual(scanned[0].name, "old-feat")
+            self.assertEqual(scanned[0].state, "archived")
+            self.assertEqual(scanned[0].kind, "archived")
+
+            tui = ws.WorkspaceTUI(root)
+            tui.all_items = scanned
+            tui.apply_filter()
+            self.assertEqual(tui.filtered, [])
+            tui.show_archived = True
+            tui.apply_filter()
+            self.assertEqual([w.name for w in tui.filtered], ["old-feat"])
+
 
 if __name__ == "__main__":
     unittest.main()

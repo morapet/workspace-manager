@@ -20,8 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-STATES = ("active", "review", "paused", "merged", "archive", "untracked")
-EDITABLE_STATES = ("active", "review", "paused", "merged", "archive")
+STATES = ("active", "review", "paused", "merged", "archived", "archive", "untracked")
+EDITABLE_STATES = ("active", "review", "paused", "merged", "archived", "archive")
 PHASES = ("spec", "plan", "build", "verify", "review", "merged")
 FACTORY_STAGES = (
     ("spec", "Draft/refine SPEC.md (Jira, measurable criteria, out-of-scope)"),
@@ -63,6 +63,7 @@ STATE_BADGE = {
     "review": "review",
     "paused": "paused",
     "merged": "merged",
+    "archived": "archived",
     "archive": "archive",
     "untracked": "untracked",
 }
@@ -74,6 +75,7 @@ STATE_ORDER = {
     "untracked": 3,
     "merged": 4,
     "archive": 5,
+    "archived": 6,
 }
 OWNER_BADGE = {
     "human": "me",
@@ -577,10 +579,87 @@ def scan_workspaces(root: Path | None = None) -> list[WorkspaceItem]:
                 items.append(ws)
     by_name = {w.name: w for w in items}
     for w in items:
-        if w.parent and w.parent in by_name and w.state not in ("merged", "archive"):
+        if w.parent and w.parent in by_name and w.state not in ("merged", "archive", "archived"):
             by_name[w.parent].fork_workspaces.append(w.name)
+
+    arch_root = base / "_shared" / "archive" / "workspaces"
+    if arch_root.is_dir():
+        for p in sorted(arch_root.iterdir(), key=lambda x: x.name.lower()):
+            if not p.is_dir() or p.name.startswith(".") or p.name in by_name:
+                continue
+            aw = _inspect_entry(p)
+            if aw is not None:
+                aw.kind = "archived"
+                aw.state = "archived"
+                items.append(aw)
+
     items.sort(key=lambda w: (STATE_ORDER.get(w.state, 99), -w.mtime, w.name.lower()))
     return items
+
+
+ARCHIVE_TEXT_EXTS = {".md", ".txt", ".rst", ".json", ".yaml", ".yml", ".csv", ".sql"}
+ARCHIVE_MAX_FILE_BYTES = 2 * 1024 * 1024
+
+
+def archive_and_delete_workspace(
+    ws_name: str,
+    root: Path | None = None,
+    *,
+    archive: bool = True,
+) -> tuple[Path | None, int]:
+    """Archive uncommitted top-level docs/manifests to _shared/archive/workspaces/<name>/, then delete workspace."""
+    base = (root or workspace_root()).resolve()
+    target = validate_feature_name(ws_name, root=base)
+    archive_dir: Path | None = None
+    copied = 0
+
+    if archive:
+        dest = base / "_shared" / "archive" / "workspaces" / ws_name
+        files_to_copy: list[tuple[Path, Path]] = []
+        for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_symlink():
+                continue
+            if entry.is_file():
+                if entry.suffix.lower() in ARCHIVE_TEXT_EXTS or entry.name in ("SPEC.md", "PLAN.md", "HANDOFF.md", "workspace.json"):
+                    try:
+                        if entry.stat().st_size <= ARCHIVE_MAX_FILE_BYTES:
+                            files_to_copy.append((entry, dest / entry.name))
+                    except OSError:
+                        pass
+            elif entry.is_dir():
+                # Skip git repos, logs, hidden dirs, and build/dependency trees
+                if entry.name == "logs" or entry.name.startswith(".") or (entry / ".git").exists():
+                    continue
+                if entry.name.lower() == "docs" or entry.name.lower().startswith("notes"):
+                    for sub in entry.rglob("*"):
+                        if sub.is_file() and not sub.is_symlink() and sub.suffix.lower() in ARCHIVE_TEXT_EXTS:
+                            try:
+                                if sub.stat().st_size <= ARCHIVE_MAX_FILE_BYTES:
+                                    files_to_copy.append((sub, dest / sub.relative_to(target)))
+                            except OSError:
+                                pass
+
+        if files_to_copy:
+            dest.mkdir(parents=True, exist_ok=True)
+            for src_f, dst_f in files_to_copy:
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
+                copied += 1
+            mf_path = dest / "workspace.json"
+            if mf_path.is_file():
+                try:
+                    data = json.loads(mf_path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        data.setdefault("final_state", data.get("state", ""))
+                        data["state"] = "archived"
+                        data["archived_at"] = utc_now_iso()
+                        mf_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                except (OSError, json.JSONDecodeError):
+                    pass
+            archive_dir = dest
+
+    shutil.rmtree(target)
+    return archive_dir, copied
 
 
 def check_cleanup_safety(ws: WorkspaceItem) -> tuple[bool, list[str]]:
@@ -1106,6 +1185,7 @@ class WorkspaceTUI:
         self.state_filter = "all"
         self.owner_filter = "all"
         self.show_non_repo_dirs = False
+        self.show_archived = False
         self.show_sizes = False
         self.size_cache: dict[str, int] = {}
         self.marked: set[str] = set()
@@ -1141,6 +1221,8 @@ class WorkspaceTUI:
         out: list[WorkspaceItem] = []
         for ws in self.all_items:
             if not self.show_non_repo_dirs and ws.kind == "dir":
+                continue
+            if not self.show_archived and ws.state in ("archived", "archive") and self.state_filter not in ("archived", "archive"):
                 continue
             if self.state_filter != "all" and ws.state != self.state_filter:
                 continue
@@ -1210,6 +1292,7 @@ class WorkspaceTUI:
             "review": curses.color_pair(2) | curses.A_BOLD,
             "paused": curses.color_pair(3),
             "merged": curses.color_pair(4),
+            "archived": curses.color_pair(6) | curses.A_DIM,
             "archive": curses.color_pair(6) | curses.A_DIM,
             "untracked": curses.color_pair(6) | curses.A_DIM,
         }
@@ -1293,6 +1376,9 @@ class WorkspaceTUI:
             curses.curs_set(0)
 
     def _modal_clean(self, stdscr: Any, ws: WorkspaceItem) -> bool:
+        if ws.kind == "archived":
+            self.status_msg = f"'{ws.name}' is already archived in _shared/archive/workspaces/"
+            return False
         self.status_msg = f"Checking git & PR status for {ws.name}..."
         self._draw(stdscr)
         safe, report = check_cleanup_safety(ws)
@@ -1321,7 +1407,12 @@ class WorkspaceTUI:
 
                 prompt_y = 3 + max_lines
                 _safe_addnstr(
-                    win, prompt_y, 2, f"Type '{ws.name}' + Enter to DELETE (Esc to cancel):", box_w - 4, curses.A_BOLD
+                    win,
+                    prompt_y,
+                    2,
+                    f"Archive docs & DELETE '{ws.name}' — type name + Enter (Esc cancel):",
+                    box_w - 4,
+                    curses.A_BOLD,
                 )
                 _safe_addnstr(win, prompt_y + 1, 3, typed.ljust(box_w - 6), box_w - 6, curses.A_REVERSE)
                 win.refresh()
@@ -1331,8 +1422,7 @@ class WorkspaceTUI:
                     return False
                 elif ch in (10, 13, curses.KEY_ENTER):
                     if typed == ws.name:
-                        target = validate_feature_name(ws.name, root=self.root)
-                        shutil.rmtree(target)
+                        archive_and_delete_workspace(ws.name, root=self.root)
                         return True
                     return False
                 elif ch in (curses.KEY_BACKSPACE, 127, 8):
@@ -1343,7 +1433,9 @@ class WorkspaceTUI:
             curses.curs_set(0)
 
     def _modal_delete(self, stdscr: Any, targets: list[WorkspaceItem]) -> int:
+        targets = [w for w in targets if w.kind != "archived"]
         if not targets:
+            self.status_msg = "Archived entries are preserved in _shared/archive/workspaces/"
             return 0
         all_merged = all(w.state == "merged" for w in targets)
         if not all_merged and len(targets) == 1:
@@ -1389,7 +1481,7 @@ class WorkspaceTUI:
                     win,
                     box_h - 2,
                     2,
-                    f"Delete {len(targets)} merged workspace{'s' if len(targets) != 1 else ''}? [y/N]",
+                    f"Archive docs -> _shared/archive/ & delete {len(targets)} merged? [y/N]",
                     box_w - 4,
                     curses.A_BOLD,
                 )
@@ -1399,8 +1491,7 @@ class WorkspaceTUI:
                 if ch in (ord("y"), ord("Y")):
                     deleted = 0
                     for ws in targets:
-                        target = validate_feature_name(ws.name, root=self.root)
-                        shutil.rmtree(target)
+                        archive_and_delete_workspace(ws.name, root=self.root)
                         self.marked.discard(ws.name)
                         self.size_cache.pop(ws.name, None)
                         deleted += 1
@@ -1446,8 +1537,7 @@ class WorkspaceTUI:
                     if typed == "DELETE":
                         deleted = 0
                         for ws in targets:
-                            target = validate_feature_name(ws.name, root=self.root)
-                            shutil.rmtree(target)
+                            archive_and_delete_workspace(ws.name, root=self.root)
                             self.marked.discard(ws.name)
                             self.size_cache.pop(ws.name, None)
                             deleted += 1
@@ -1470,7 +1560,11 @@ class WorkspaceTUI:
 
         # Header counts
         counts: dict[str, int] = {}
-        visible_pool = [x for x in self.all_items if self.show_non_repo_dirs or x.kind != "dir"]
+        visible_pool = [
+            x for x in self.all_items
+            if (self.show_non_repo_dirs or x.kind != "dir")
+            and (self.show_archived or x.state not in ("archived", "archive"))
+        ]
         for x in visible_pool:
             counts[x.state] = counts.get(x.state, 0) + 1
         summary = " · ".join(
@@ -1482,9 +1576,10 @@ class WorkspaceTUI:
         # Filter bar
         q_display = f"{self.query}_" if self.searching else (self.query or "(press /)")
         non_repo_lbl = "on" if self.show_non_repo_dirs else "off"
+        arch_lbl = "on" if self.show_archived else "off"
         fbar = (
             f" Filter: {q_display}  |  State[f]: {self.state_filter}"
-            f"  |  By[o]: {self.owner_filter}  |  Dirs[a]: {non_repo_lbl}"
+            f"  |  By[o]: {self.owner_filter}  |  Dirs[a]: {non_repo_lbl}  |  Arch[A]: {arch_lbl}"
         )
         _safe_addnstr(stdscr, 1, 0, fbar, w, curses.A_DIM if not self.searching else curses.A_BOLD)
         _safe_addnstr(stdscr, 2, 0, "─" * w, w, curses.A_DIM)
@@ -2181,6 +2276,11 @@ class WorkspaceTUI:
                 self.show_non_repo_dirs = not self.show_non_repo_dirs
                 self.pane = "list"
                 self.apply_filter()
+            elif ch == ord("A"):
+                self.show_archived = not self.show_archived
+                self.pane = "list"
+                self.apply_filter()
+                self.status_msg = f"Archived workspaces: {'shown' if self.show_archived else 'hidden'}"
             elif ch == ord("r"):
                 cur = self.current()
                 self.reload(keep_name=cur.name if cur else None)
@@ -2322,6 +2422,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--state", choices=("all",) + STATES, default="all")
     p_list.add_argument("--owner", choices=("all",) + OWNERS, default="all")
     p_list.add_argument("--all", action="store_true", help="Include non-repo directories")
+    p_list.add_argument("--archived", action="store_true", help="Include archived workspaces from _shared/archive/workspaces/")
     p_list.add_argument("--size", action="store_true", help="Include disk usage column")
     p_list.add_argument("--json", action="store_true", dest="as_json")
 
@@ -2353,8 +2454,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync", help="Sync GitHub PR URLs and merge states into workspace.json")
     p_sync.add_argument("name", nargs="?", default=None, help="Optional single workspace name")
 
-    p_clean = sub.add_parser("clean", help="Interactively clean up merged workspaces")
+    p_clean = sub.add_parser("clean", help="Archive docs and delete merged workspaces")
     p_clean.add_argument("--merged", action="store_true", help="Target all workspaces in merged state")
+    p_clean.add_argument("--no-archive", action="store_true", help="Delete without archiving docs to _shared/archive/")
 
     p_new = sub.add_parser("new", help="Create a new feature workspace")
     p_new.add_argument("name")
@@ -2387,6 +2489,7 @@ def main(argv: list[str] | None = None) -> int:
         out = [
             w for w in items
             if (args.all or w.kind != "dir")
+            and (args.archived or args.state in ("archived", "archive") or w.state not in ("archived", "archive"))
             and (args.state == "all" or w.state == args.state)
             and (args.owner == "all" or w.created_by == args.owner)
         ]
@@ -2544,12 +2647,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"=== {w.name} ({format_size(sizes.get(w.name, -1))}) [{tag}] ===")
             for line in report:
                 print(f"  {line}")
-            ans = input(f"Delete '{w.name}'? [y/N]: ").strip().lower()
+            ans = input(f"Archive docs -> _shared/archive/ & DELETE '{w.name}'? [y/N]: ").strip().lower()
             if ans == "y":
-                target = validate_feature_name(w.name, root=root)
-                shutil.rmtree(target)
+                arch_dir, n_files = archive_and_delete_workspace(w.name, root=root, archive=not args.no_archive)
                 deleted += 1
-                print(f"  Deleted {w.name}\n")
+                arch_msg = f" (archived {n_files} doc(s) -> {arch_dir})" if arch_dir else ""
+                print(f"  Deleted {w.name}{arch_msg}\n")
             else:
                 print("  Skipped.\n")
         print(f"Deleted {deleted}/{len(targets)} workspaces.")

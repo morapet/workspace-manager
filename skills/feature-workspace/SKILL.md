@@ -78,7 +78,7 @@ Example:
 
 ## Completion and cleanup
 
-- After the entire feature is merged, remove its local repository checkouts and feature directory. Do not clean up merely because one repository or one PR has merged.
+- After the entire feature is merged, archive uncommitted top-level docs (`workspace.json`, `SPEC.md`, `PLAN.md`, `HANDOFF.md`, loose `*.md`/`*.txt`, and non-git `docs/`/`notes*`) into `~/workspace/_shared/archive/workspaces/<feature-name>/`, then remove its local repository checkouts, logs, and feature directory. Do not clean up merely because one repository or one PR has merged.
 - Identify every participating repository and feature PR, including dependent PRs. Verify their merge status through the hosting service, for example `gh pr view <pr> --repo <owner/repo> --json state,mergedAt,url`. A closed, unmerged PR does not count as merged. If the feature's scope or merge status cannot be established, stop cleanup and ask the user.
 - Before deletion, inspect every checkout for staged, unstaged, untracked, and ignored files, stashes, and local-only branches or commits. Refresh remote refs when necessary to establish what is preserved remotely. Squash and rebase merges may change commit IDs: use PR merge evidence rather than assuming an ancestry mismatch means unmerged work.
 - Do not discard local-only work, unrelated branches, artifacts, or backups without the user's explicit approval. Preserve requested items outside the feature root before removing it. If safety cannot be established, leave the feature in place and explain the blocker.

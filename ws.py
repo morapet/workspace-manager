@@ -751,6 +751,14 @@ def load_recent_sessions(root: Path, db_path: Path | None = None) -> dict[str, l
     return by_ws
 
 
+def detect_current_workspace(root: Path, cwd: Path | None = None) -> str | None:
+    try:
+        rel = (cwd or Path.cwd()).resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return rel.parts[0] if rel.parts else None
+
+
 def find_latest_log(ws_path: Path) -> Path | None:
     """Return the most recently modified file inside ws_path/logs/."""
     logs_dir = ws_path / "logs"
@@ -1626,7 +1634,11 @@ class WorkspaceTUI:
         curses.curs_set(0)
         stdscr.keypad(True)
         self._init_colors()
-        self.reload()
+        cur_ws = detect_current_workspace(self.root)
+        self.reload(keep_name=cur_ws)
+        if cur_ws and not any(w.name == cur_ws for w in self.filtered) and any(w.name == cur_ws for w in self.all_items):
+            self.show_non_repo_dirs = True
+            self.apply_filter(keep_name=cur_ws)
 
         while True:
             self._draw(stdscr)

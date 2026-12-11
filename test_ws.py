@@ -168,6 +168,16 @@ class TestWs(unittest.TestCase):
             self.assertEqual(prog.next_task, "Step 3")
             self.assertEqual(ws.render_progress_bar(2, 4, width=4), "[██░░]")
 
+    def test_detect_current_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            sub = root / "my-feat" / "task-service" / "src"
+            sub.mkdir(parents=True)
+            self.assertEqual(ws.detect_current_workspace(root, sub), "my-feat")
+            self.assertEqual(ws.detect_current_workspace(root, root / "my-feat"), "my-feat")
+            self.assertIsNone(ws.detect_current_workspace(root, root))
+            self.assertIsNone(ws.detect_current_workspace(root, Path(tmp)))
+
 
 if __name__ == "__main__":
     unittest.main()

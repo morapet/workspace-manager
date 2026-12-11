@@ -51,7 +51,8 @@ ws clean --merged                         # interactive safe cleanup of merged w
 | `L` | Tail newest file in `logs/` (`less +F`) |
 | `d` | Show disk usage column |
 | `n` / `e` / `s` | New workspace / edit `workspace.json` / cycle state |
-| `c` / `C` | Safe cleanup selected workspace / batch-clean `merged` workspaces |
+| `Shift+↑` / `Shift+↓` / `Space` | Multi-select / unselect workspaces (`Esc` clears) |
+| `Del` / `c` / `C` | Delete selected (`[y/N]` for `merged`; typed confirm otherwise) / batch-clean all `merged` |
 | `q` | Quit |
 
 ## Configuration

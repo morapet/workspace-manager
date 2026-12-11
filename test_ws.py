@@ -143,6 +143,31 @@ class TestWs(unittest.TestCase):
         self.assertEqual(len(unmatched), 1)
         self.assertEqual(unmatched[0][0], "other#99")
 
+    def test_plan_progress_and_scaffold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            self.assertFalse(ws.parse_plan_progress(p).exists)
+            c_spec, c_plan = ws.scaffold_factory_docs(p, name="demo", description="Test", jira_keys=["DEMO7-123"])
+            self.assertTrue(c_spec and c_plan)
+            # Never overwrite existing docs
+            self.assertEqual(ws.scaffold_factory_docs(p, name="demo"), (False, False))
+
+            (p / "PLAN.md").write_text(
+                "# Plan\n\n## Tasks\n"
+                "- [x] Step 1\n"
+                "- [X] Step 2\n"
+                "- [ ] Step 3\n\n"
+                "## Detours & Side Investigations\n"
+                "- [x] Resolved detour\n"
+                "- [ ] Open detour\n",
+                encoding="utf-8",
+            )
+            prog = ws.parse_plan_progress(p)
+            self.assertTrue(prog.exists)
+            self.assertEqual((prog.done, prog.total, prog.detours), (2, 3, 1))
+            self.assertEqual(prog.next_task, "Step 3")
+            self.assertEqual(ws.render_progress_bar(2, 4, width=4), "[██░░]")
+
 
 if __name__ == "__main__":
     unittest.main()

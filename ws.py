@@ -21,6 +21,39 @@ from typing import Any
 
 STATES = ("active", "review", "paused", "merged", "archive", "untracked")
 EDITABLE_STATES = ("active", "review", "paused", "merged", "archive")
+PHASES = ("spec", "plan", "build", "verify", "review", "merged")
+FACTORY_STAGES = (
+    ("spec", "Draft/refine SPEC.md (Jira, measurable criteria, out-of-scope)"),
+    ("plan", "Inspect repos & write/update PLAN.md (steps, risks, verification)"),
+    ("build", "Execute next unchecked task in PLAN.md & log any detours"),
+    ("verify", "Run tests/perf into logs/ & record measurements in PLAN.md"),
+    ("review", "Review all repo diffs against SPEC.md before/during PR"),
+)
+FACTORY_PROMPTS = {
+    "spec": (
+        "Read workspace.json and SPEC.md (if present). Inspect any Jira keys and repos in this workspace, "
+        "then draft or refine SPEC.md with a clear problem statement, measurable acceptance criteria, and out-of-scope items. "
+        "Present the proposed spec and reasoning before making code changes."
+    ),
+    "plan": (
+        "Read SPEC.md, PLAN.md, and inspect all repos in this workspace. "
+        "Write or update PLAN.md with a concrete, ordered repo-by-repo task checklist (- [ ]), risks, and verification commands. "
+        "Present the plan first before starting implementation."
+    ),
+    "build": (
+        "Read SPEC.md and PLAN.md in this workspace. "
+        "Focus on the next unchecked task (- [ ]) in PLAN.md. Present your approach briefly, implement it, "
+        "check off completed tasks in PLAN.md, and log any unexpected side-investigations under ## Detours."
+    ),
+    "verify": (
+        "Read SPEC.md and PLAN.md. Run the relevant unit/integration/perf verification commands, "
+        "store all run logs under logs/, and record actual measurements and pass/fail evidence in PLAN.md under ## Verification."
+    ),
+    "review": (
+        "Read SPEC.md, PLAN.md, and inspect git diffs across all repos in this workspace. "
+        "Verify every acceptance criterion in SPEC.md is met with evidence, flag any bugs or gaps, and summarize PR readiness."
+    ),
+}
 OWNERS = ("human", "ai", "unknown")
 EDITABLE_OWNERS = ("human", "ai")
 
@@ -96,6 +129,15 @@ class RepoInfo:
 
 
 @dataclass
+class PlanProgress:
+    exists: bool = False
+    done: int = 0
+    total: int = 0
+    detours: int = 0
+    next_task: str = ""
+
+
+@dataclass
 class WorkspaceItem:
     name: str
     path: Path
@@ -103,12 +145,15 @@ class WorkspaceItem:
     description: str = ""
     created_by: str = "unknown"
     state: str = "untracked"
+    phase: str = ""
     prs: list[str] = field(default_factory=list)
     pr_states: dict[str, str] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
     mtime: float = 0.0
     has_manifest: bool = False
+    has_spec: bool = False
+    plan: PlanProgress = field(default_factory=PlanProgress)
     repos: list[RepoInfo] = field(default_factory=list)
     log_count: int = 0
     latest_log_mtime: float = 0.0
@@ -296,21 +341,116 @@ def load_manifest(ws_path: Path) -> dict[str, Any] | None:
     return None
 
 
+def parse_plan_progress(ws_path: Path) -> PlanProgress:
+    """Parse task checkboxes and open detours from PLAN.md."""
+    plan_file = ws_path / "PLAN.md"
+    if not plan_file.is_file():
+        return PlanProgress()
+    try:
+        lines = plan_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return PlanProgress()
+
+    done = 0
+    total = 0
+    detours = 0
+    next_task = ""
+    in_detours = False
+
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("## "):
+            in_detours = stripped.lower().startswith("## detour")
+            continue
+        m_box = re.match(r"^[-*]\s+\[([ xX])\]\s+(.+)$", stripped)
+        if m_box:
+            is_done = m_box.group(1).lower() == "x"
+            text = m_box.group(2).strip()
+            if in_detours:
+                if not is_done:
+                    detours += 1
+            else:
+                total += 1
+                if is_done:
+                    done += 1
+                elif not next_task:
+                    next_task = text
+    return PlanProgress(exists=True, done=done, total=total, detours=detours, next_task=next_task)
+
+
+def render_progress_bar(done: int, total: int, width: int = 8) -> str:
+    if total <= 0:
+        return "[" + "░" * width + "]"
+    filled = round((done / total) * width)
+    filled = max(0, min(width, filled))
+    return "[" + "█" * filled + "░" * (width - filled) + "]"
+
+
+def scaffold_factory_docs(
+    ws_path: Path,
+    *,
+    name: str,
+    description: str = "",
+    jira_keys: list[str] | None = None,
+) -> tuple[bool, bool]:
+    """Create SPEC.md and PLAN.md templates if missing. Returns (created_spec, created_plan)."""
+    created_spec = False
+    created_plan = False
+    spec_file = ws_path / "SPEC.md"
+    plan_file = ws_path / "PLAN.md"
+    jira_line = ", ".join(jira_keys) if jira_keys else "TBD"
+
+    if not spec_file.exists():
+        spec_file.write_text(
+            f"# Spec: {name}\n\n"
+            f"- **Jira:** {jira_line}\n"
+            f"- **Summary:** {description or 'TBD'}\n\n"
+            f"## Problem Statement\n\nTBD\n\n"
+            f"## Acceptance Criteria (Measurable)\n\n"
+            f"- [ ] TBD\n\n"
+            f"## Out of Scope\n\n"
+            f"- TBD\n",
+            encoding="utf-8",
+        )
+        created_spec = True
+
+    if not plan_file.exists():
+        plan_file.write_text(
+            f"# Plan: {name}\n\n"
+            f"## Tasks\n\n"
+            f"- [ ] Inspect repositories & confirm approach\n"
+            f"- [ ] Implement changes\n"
+            f"- [ ] Verify with tests/benchmarks (store logs in `logs/`)\n"
+            f"- [ ] Open/update PRs & review against `SPEC.md`\n\n"
+            f"## Detours & Side Investigations\n\n"
+            f"<!-- Log unexpected bugs, perf regressions, or dependency fixes here -->\n\n"
+            f"## Verification & Evidence\n\n"
+            f"<!-- Record actual commands, log paths under logs/, and measured numbers -->\n",
+            encoding="utf-8",
+        )
+        created_plan = True
+
+    return created_spec, created_plan
+
+
 def save_manifest(
     ws_path: Path,
     *,
     description: str,
     created_by: str = "human",
     state: str = "active",
+    phase: str | None = None,
     prs: list[str] | None = None,
     pr_states: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     existing = load_manifest(ws_path) or {}
     now = utc_now_iso()
+    eff_phase = phase if (phase is not None and (phase == "" or phase in PHASES)) else existing.get("phase", "")
     data = {
         "description": description.strip(),
         "created_by": created_by if created_by in EDITABLE_OWNERS else existing.get("created_by", "human"),
         "state": state if state in EDITABLE_STATES else existing.get("state", "active"),
+        "phase": eff_phase,
         "prs": prs if prs is not None else existing.get("prs", []),
         "pr_states": pr_states if pr_states is not None else existing.get("pr_states", {}),
         "created_at": existing.get("created_at") or now,
@@ -381,6 +521,8 @@ def _inspect_entry(entry: Path) -> WorkspaceItem | None:
         kind=kind,
         mtime=mtime,
         has_manifest=manifest is not None,
+        has_spec=(entry / "SPEC.md").is_file(),
+        plan=parse_plan_progress(entry),
         repos=repos,
         log_count=log_count,
         latest_log_mtime=latest_log_mtime,
@@ -392,6 +534,8 @@ def _inspect_entry(entry: Path) -> WorkspaceItem | None:
         ws.created_by = cb if cb in OWNERS else "unknown"
         st = str(manifest.get("state", "active"))
         ws.state = st if st in STATES else "untracked"
+        ph = str(manifest.get("phase", ""))
+        ws.phase = ph if ph in PHASES else ""
         raw_prs = manifest.get("prs", [])
         if isinstance(raw_prs, list):
             ws.prs = [str(x) for x in raw_prs if str(x).strip()]
@@ -1092,6 +1236,24 @@ class WorkspaceTUI:
                 sz_str = format_size(self._get_size(ws))
                 _safe_addnstr(stdscr, y, rx, f"Updated: {ws.display_date:<12} Size:  {sz_str}", rw)
                 y += 1
+                if ws.phase or ws.plan.exists:
+                    ph_lbl = ws.phase or ("plan" if ws.plan.exists else "spec")
+                    bar = render_progress_bar(ws.plan.done, ws.plan.total) if ws.plan.exists else ""
+                    cnt = f" {ws.plan.done}/{ws.plan.total}" if ws.plan.exists else ""
+                    det = f" · {ws.plan.detours} detour{'s' if ws.plan.detours != 1 else ''}" if ws.plan.detours else ""
+                    spec_tag = "" if ws.has_spec else " (no SPEC.md)"
+                    _safe_addnstr(
+                        stdscr,
+                        y,
+                        rx,
+                        f"Phase:   {ph_lbl:<8} {bar}{cnt}{det}{spec_tag}",
+                        rw,
+                        curses.color_pair(1) if ws.plan.total and ws.plan.done == ws.plan.total else curses.color_pair(2),
+                    )
+                    y += 1
+                    if ws.plan.next_task:
+                        _safe_addnstr(stdscr, y, rx, f"Next:    {ws.plan.next_task}", rw, curses.A_DIM)
+                        y += 1
                 jira_keys = extract_jira_keys(ws)
                 if jira_keys:
                     jbase = jira_base_url()
@@ -1245,10 +1407,101 @@ class WorkspaceTUI:
         _safe_addnstr(stdscr, h - 2, 0, "─" * w, w, curses.A_DIM)
         if self.status_msg:
             _safe_addnstr(stdscr, h - 2, 2, f" {self.status_msg} ", w - 4, curses.color_pair(3))
-        keys = " [Enter] cd [Tab] pane [u] sync [R] AI [L] log [d] size [p] PR [n] new [e] edit [c/C] clean [q] quit "
+        keys = " [Enter] cd [Tab] pane [F] factory [m/M] plan/spec [u] sync [L] log [d] size [n/e] edit [c/C] clean [q] quit "
         _safe_addnstr(stdscr, h - 1, 0, keys, w, curses.A_REVERSE)
         stdscr.refresh()
         self._prev_osc8_spans = emit_osc8_links(osc8_links, self._prev_osc8_spans)
+
+    def _edit_doc(self, stdscr: Any, ws: WorkspaceItem, filename: str) -> None:
+        scaffold_factory_docs(ws.path, name=ws.name, description=ws.description, jira_keys=extract_jira_keys(ws))
+        doc_path = ws.path / filename
+        editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi") or "vi"
+        curses.endwin()
+        try:
+            subprocess.run([editor, str(doc_path)], check=False)
+        finally:
+            stdscr.refresh()
+            curses.doupdate()
+        self.reload(keep_name=ws.name)
+        self.status_msg = f"Updated {filename}"
+
+    def _modal_factory(self, stdscr: Any, ws: WorkspaceItem) -> str | None:
+        cur_phase = ws.phase if ws.phase in [s[0] for s in FACTORY_STAGES] else "spec"
+        sel = [s[0] for s in FACTORY_STAGES].index(cur_phase)
+        while True:
+            h, w = stdscr.getmaxyx()
+            box_w = min(w - 4, 84)
+            box_h = len(FACTORY_STAGES) + 7
+            top = max(1, (h - box_h) // 2)
+            left = max(1, (w - box_w) // 2)
+
+            win = curses.newwin(box_h, box_w, top, left)
+            win.keypad(True)
+            win.erase()
+            win.box()
+            _safe_addnstr(win, 0, 2, f" Feature Factory — {ws.name} ", box_w - 4, curses.color_pair(2) | curses.A_BOLD)
+            for i, (stage, desc) in enumerate(FACTORY_STAGES):
+                mark = "*" if stage == ws.phase else " "
+                line = f"{'> ' if i == sel else '  '}{mark}{stage:<7}  {desc}"
+                attr = (curses.color_pair(7) | curses.A_BOLD) if i == sel else 0
+                _safe_addnstr(win, 2 + i, 2, line.ljust(box_w - 4), box_w - 4, attr)
+            _safe_addnstr(
+                win,
+                box_h - 3,
+                2,
+                f"Docs: SPEC.md={'yes' if ws.has_spec else 'no'}  PLAN.md={'yes' if ws.plan.exists else 'no'} ({ws.plan.done}/{ws.plan.total})",
+                box_w - 4,
+                curses.A_DIM,
+            )
+            _safe_addnstr(
+                win,
+                box_h - 2,
+                2,
+                "[Enter] launch AI stage  [i] init docs  [m] PLAN  [M] SPEC  [Esc] cancel",
+                box_w - 4,
+                curses.A_DIM,
+            )
+            win.refresh()
+
+            ch = win.getch()
+            if ch in (27, ord("q")):
+                return None
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                sel = min(len(FACTORY_STAGES) - 1, sel + 1)
+            elif ch in (curses.KEY_UP, ord("k")):
+                sel = max(0, sel - 1)
+            elif ch == ord("i"):
+                c_spec, c_plan = scaffold_factory_docs(
+                    ws.path, name=ws.name, description=ws.description, jira_keys=extract_jira_keys(ws)
+                )
+                save_manifest(
+                    ws.path,
+                    description=ws.description,
+                    created_by=ws.created_by if ws.created_by in EDITABLE_OWNERS else "human",
+                    state=ws.state if ws.state in EDITABLE_STATES else "active",
+                    phase=ws.phase or "spec",
+                )
+                self.reload(keep_name=ws.name)
+                created = [f for f, ok in (("SPEC.md", c_spec), ("PLAN.md", c_plan)) if ok]
+                self.status_msg = f"Created {', '.join(created)}" if created else "SPEC.md & PLAN.md already exist."
+                return None
+            elif ch == ord("m"):
+                self._edit_doc(stdscr, ws, "PLAN.md")
+                return None
+            elif ch == ord("M"):
+                self._edit_doc(stdscr, ws, "SPEC.md")
+                return None
+            elif ch in (10, 13, curses.KEY_ENTER):
+                stage = FACTORY_STAGES[sel][0]
+                scaffold_factory_docs(ws.path, name=ws.name, description=ws.description, jira_keys=extract_jira_keys(ws))
+                save_manifest(
+                    ws.path,
+                    description=ws.description,
+                    created_by=ws.created_by if ws.created_by in EDITABLE_OWNERS else "human",
+                    state=ws.state if ws.state in EDITABLE_STATES else "active",
+                    phase=stage,
+                )
+                return f"FACTORY:{stage}:{ws.path}"
 
     def _modal_resume_session(self, stdscr: Any, ws: WorkspaceItem) -> str | None:
         sessions = self.sessions_by_ws.get(ws.name, [])
@@ -1410,6 +1663,20 @@ class WorkspaceTUI:
                     action = self._modal_resume_session(stdscr, cur)
                     if action:
                         return action
+            elif ch == ord("F"):
+                cur = self.current()
+                if cur:
+                    action = self._modal_factory(stdscr, cur)
+                    if action:
+                        return action
+            elif ch == ord("m"):
+                cur = self.current()
+                if cur:
+                    self._edit_doc(stdscr, cur, "PLAN.md")
+            elif ch == ord("M"):
+                cur = self.current()
+                if cur:
+                    self._edit_doc(stdscr, cur, "SPEC.md")
             elif ch == ord("L"):
                 cur = self.current()
                 if cur:
@@ -1608,7 +1875,7 @@ class WorkspaceTUI:
 SHELL_SNIPPET = """# ws — workspace switcher wrapper
 ws() {
   case "$1" in
-    list|edit|sync|clean|init-shell|-h|--help)
+    list|edit|sync|clean|init-feature|stage-prompt|init-shell|-h|--help)
       ws-cli "$@"
       return $?
       ;;
@@ -1623,6 +1890,14 @@ ws() {
         local sid="${rest%%:*}"
         local dir="${rest#*:}"
         [ -d "$dir" ] && cd "$dir" && copilot --resume "$sid"
+        ;;
+      FACTORY:*)
+        local rest="${action#FACTORY:}"
+        local stage="${rest%%:*}"
+        local dir="${rest#*:}"
+        local prompt
+        prompt=$(ws-cli stage-prompt "$stage")
+        [ -d "$dir" ] && cd "$dir" && copilot -i "$prompt"
         ;;
       *)
         [ -d "$action" ] && cd "$action" || return 1
@@ -1651,6 +1926,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_resume = sub.add_parser("resume", help="Switch to workspace and resume latest Copilot CLI session")
     p_resume.add_argument("query")
+
+    p_stage = sub.add_parser("stage", help="Launch a Feature Factory stage in Copilot CLI")
+    p_stage.add_argument("query")
+    p_stage.add_argument("phase", choices=[s[0] for s in FACTORY_STAGES])
+
+    p_sp = sub.add_parser("stage-prompt", help="Print the Copilot prompt for a factory stage")
+    p_sp.add_argument("phase", choices=[s[0] for s in FACTORY_STAGES])
+
+    p_initf = sub.add_parser("init-feature", help="Scaffold SPEC.md & PLAN.md in a workspace")
+    p_initf.add_argument("query")
 
     p_sync = sub.add_parser("sync", help="Sync GitHub PR URLs and merge states into workspace.json")
     p_sync.add_argument("name", nargs="?", default=None, help="Optional single workspace name")
@@ -1727,6 +2012,50 @@ def main(argv: list[str] | None = None) -> int:
         for name, prs, pr_states, new_st in results:
             st_summary = ", ".join(f"{resolve_pr_link(u, [])[0]}:{pr_states.get(u, '?')}" for u in prs) or "-"
             print(f"{name:<34} {STATE_BADGE.get(new_st, 'UNTR'):<4} {st_summary}")
+        return 0
+
+    if args.cmd == "stage-prompt":
+        sys.stdout.write(FACTORY_PROMPTS[args.phase] + "\n")
+        return 0
+
+    if args.cmd == "init-feature":
+        items = scan_workspaces(root)
+        q = args.query.lower()
+        matches = [w for w in items if w.name.lower() == q] or [w for w in items if q in w.name.lower()]
+        if len(matches) != 1:
+            msg = f"no workspace matching '{args.query}'" if not matches else f"ambiguous: {', '.join(m.name for m in matches[:6])}"
+            sys.stderr.write(f"ws: {msg}\n")
+            return 1
+        w = matches[0]
+        c_spec, c_plan = scaffold_factory_docs(w.path, name=w.name, description=w.description, jira_keys=extract_jira_keys(w))
+        save_manifest(
+            w.path,
+            description=w.description,
+            created_by=w.created_by if w.created_by in EDITABLE_OWNERS else "human",
+            state=w.state if w.state in EDITABLE_STATES else "active",
+            phase=w.phase or "spec",
+        )
+        print(f"{w.name}: SPEC.md={'created' if c_spec else 'exists'}, PLAN.md={'created' if c_plan else 'exists'}")
+        return 0
+
+    if args.cmd == "stage":
+        items = scan_workspaces(root)
+        q = args.query.lower()
+        matches = [w for w in items if w.name.lower() == q] or [w for w in items if q in w.name.lower()]
+        if len(matches) != 1:
+            msg = f"no workspace matching '{args.query}'" if not matches else f"ambiguous: {', '.join(m.name for m in matches[:6])}"
+            sys.stderr.write(f"ws: {msg}\n")
+            return 1
+        w = matches[0]
+        scaffold_factory_docs(w.path, name=w.name, description=w.description, jira_keys=extract_jira_keys(w))
+        save_manifest(
+            w.path,
+            description=w.description,
+            created_by=w.created_by if w.created_by in EDITABLE_OWNERS else "human",
+            state=w.state if w.state in EDITABLE_STATES else "active",
+            phase=args.phase,
+        )
+        emit_action(f"FACTORY:{args.phase}:{w.path}", args.cd_fd)
         return 0
 
     if args.cmd == "resume":

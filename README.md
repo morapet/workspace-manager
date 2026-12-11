@@ -10,6 +10,7 @@ Zero-dependency Python 3 terminal UI & CLI for managing feature-scoped multi-rep
 - **Live PR sync (`[u]` / `ws sync`)** — queries `gh` to populate PR URLs & `OPEN`/`DRAFT`/`MERGED` states and auto-marks workspaces `merged` once all PRs are merged.
 - **Safe cleanup (`[c]` / `[C]` / `ws clean --merged`)** — checks `git status`, stashes, disk usage, and `gh` PR status before deleting anything.
 - **Quick log viewer (`[L]`)** — opens the newest file in `<feature>/logs/` with `less +F`.
+- **Feature Factory (`[F]` / `[m]` / `[M]` / `ws stage`)** — tracks `SPEC.md` (requirements & measurable acceptance criteria) + `PLAN.md` (repo task checklist, detours, verification evidence), renders a live progress bar in the right pane, and launches stage-specific Copilot CLI sessions (`spec` → `plan` → `build` → `verify` → `review`).
 
 ## Install
 
@@ -43,6 +44,8 @@ ws clean --merged                         # interactive safe cleanup of merged w
 | `/` | Live search |
 | `f` / `o` / `a` | Filter by state / owner (`me`/`ai`) / toggle non-repo dirs |
 | `u` | Sync PR URLs & statuses via `gh` |
+| `F` | Open Feature Factory modal (launch `spec`/`plan`/`build`/`verify`/`review` in Copilot) |
+| `m` / `M` | Edit `PLAN.md` / `SPEC.md` in `$EDITOR` |
 | `p` | Copy/open PR URL (OSC 52 over SSH) |
 | `R` | Resume Copilot CLI session |
 | `L` | Tail newest file in `logs/` (`less +F`) |

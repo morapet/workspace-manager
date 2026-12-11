@@ -43,7 +43,9 @@ Example:
   "description": "Short summary of what this workspace is for",
   "created_by": "ai",
   "state": "active",
+  "phase": "build",
   "prs": [],
+  "pr_states": {},
   "created_at": "2026-12-11T00:00:00Z",
   "updated_at": "2026-12-11T00:00:00Z"
 }
@@ -51,7 +53,13 @@ Example:
 
 - Allowed `created_by` values: `"ai"`, `"human"`.
 - Allowed `state` values: `"active"`, `"review"`, `"paused"`, `"merged"`, `"archive"`.
+- Allowed `phase` values: `"spec"`, `"plan"`, `"build"`, `"verify"`, `"review"`, `"merged"`.
 - Keep non-feature persistent directories (backups, shared tools, perf archives) under `~/workspace/_shared/` so top-level entries stay focused on features.
+
+## Feature Factory (`SPEC.md` & `PLAN.md`)
+
+- For non-trivial features, maintain `SPEC.md` (problem statement, Jira keys, measurable acceptance criteria, out-of-scope) and `PLAN.md` (ordered `- [ ]` / `- [x]` repo tasks, `## Detours & Side Investigations`, and `## Verification & Evidence` referencing `logs/`) in `~/workspace/<feature-name>/`.
+- When entering an existing feature workspace, read `SPEC.md` and `PLAN.md` first if present. Update checkboxes, active detours, verification measurements, and `workspace.json` `phase` as work progresses.
 
 ## Local test and development logs
 

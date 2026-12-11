@@ -195,6 +195,33 @@ class TestWs(unittest.TestCase):
         app._shift_select(-1)  # at boundary 0, toggles w0 off
         self.assertEqual((app.selected, app.marked), (0, set()))
 
+    def test_fork_detours(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            s1 = st / "sess-1"
+            s1.mkdir()
+            (s1 / "workspace.yaml").write_text("id: sess-1\nfork_count: 2\n", encoding="utf-8")
+            s2 = st / "sess-2"
+            s2.mkdir()
+            (s2 / "workspace.yaml").write_text("id: sess-2\nfork_count: 0\n", encoding="utf-8")
+
+            sessions = {"demo": [("sess-1", "2026-12-11", "Main"), ("sess-2", "2026-12-11", "Other")]}
+            forks = ws.load_session_forks(sessions, state_dir=st)
+            self.assertEqual(forks, {"sess-1": 2})
+
+            item = ws.WorkspaceItem(
+                name="demo",
+                path=st / "demo",
+                kind="feature",
+                repos=[ws.RepoInfo(name="task-service", path=st / "demo/ps", branch="feat/a", extra_branches=["fix/detour"])],
+                fork_workspaces=["demo-side-exp"],
+            )
+            total, parts = ws.detect_fork_detours(item, sessions["demo"], forks)
+            self.assertEqual(total, 4)
+            self.assertTrue(any("2 AI forks" in p for p in parts))
+            self.assertTrue(any("1 branch" in p for p in parts))
+            self.assertTrue(any("demo-side-exp" in p for p in parts))
+
 
 if __name__ == "__main__":
     unittest.main()

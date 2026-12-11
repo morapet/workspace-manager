@@ -127,6 +127,7 @@ class RepoInfo:
     ahead: str = ""
     remote_slug: str = ""
     remote_host: str = ""
+    extra_branches: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -147,6 +148,8 @@ class WorkspaceItem:
     created_by: str = "unknown"
     state: str = "untracked"
     phase: str = ""
+    parent: str = ""
+    fork_workspaces: list[str] = field(default_factory=list)
     prs: list[str] = field(default_factory=list)
     pr_states: dict[str, str] = field(default_factory=dict)
     created_at: str = ""
@@ -218,6 +221,11 @@ def inspect_git_repo(repo_path: Path) -> RepoInfo:
     stashes = len(stash_out.splitlines()) if stash_out else 0
     ahead = _run_git(repo_path, ["rev-list", "--count", "@{u}..HEAD"])
     url = _run_git(repo_path, ["remote", "get-url", "origin"])
+    heads_out = _run_git(repo_path, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    extra_branches = [
+        b for b in (heads_out.splitlines() if heads_out else [])
+        if b and b != branch and b not in ("main", "master", "develop") and not b.startswith("release/")
+    ]
     slug = ""
     host = ""
     if url:
@@ -234,6 +242,7 @@ def inspect_git_repo(repo_path: Path) -> RepoInfo:
         ahead=ahead,
         remote_slug=slug,
         remote_host=host,
+        extra_branches=extra_branches,
     )
 
 
@@ -537,6 +546,7 @@ def _inspect_entry(entry: Path) -> WorkspaceItem | None:
         ws.state = st if st in STATES else "untracked"
         ph = str(manifest.get("phase", ""))
         ws.phase = ph if ph in PHASES else ""
+        ws.parent = str(manifest.get("parent", "")).strip()
         raw_prs = manifest.get("prs", [])
         if isinstance(raw_prs, list):
             ws.prs = [str(x) for x in raw_prs if str(x).strip()]
@@ -558,6 +568,10 @@ def scan_workspaces(root: Path | None = None) -> list[WorkspaceItem]:
         for ws in pool.map(_inspect_entry, entries):
             if ws is not None:
                 items.append(ws)
+    by_name = {w.name: w for w in items}
+    for w in items:
+        if w.parent and w.parent in by_name and w.state not in ("merged", "archive"):
+            by_name[w.parent].fork_workspaces.append(w.name)
     items.sort(key=lambda w: (STATE_ORDER.get(w.state, 99), -w.mtime, w.name.lower()))
     return items
 
@@ -751,6 +765,53 @@ def load_recent_sessions(root: Path, db_path: Path | None = None) -> dict[str, l
     return by_ws
 
 
+def load_session_forks(
+    sessions_by_ws: dict[str, list[tuple[str, str, str]]],
+    state_dir: Path | None = None,
+) -> dict[str, int]:
+    """Read fork_count from ~/.copilot/session-state/<sid>/workspace.yaml for known sessions."""
+    base = state_dir or (Path.home() / ".copilot" / "session-state")
+    if not base.is_dir():
+        return {}
+    forks: dict[str, int] = {}
+    for sess_list in sessions_by_ws.values():
+        for sid, _, _ in sess_list:
+            wf = base / sid / "workspace.yaml"
+            if not wf.is_file():
+                continue
+            try:
+                for line in wf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("fork_count:"):
+                        val = int(line.split(":", 1)[1].strip())
+                        if val > 0:
+                            forks[sid] = val
+                        break
+            except (OSError, ValueError):
+                pass
+    return forks
+
+
+def detect_fork_detours(
+    ws: WorkspaceItem,
+    sessions: list[tuple[str, str, str]],
+    session_forks: dict[str, int],
+) -> tuple[int, list[str]]:
+    """Return (total_fork_detours, short_summary_parts) from AI forks, extra git branches, and child workspaces."""
+    ai_forks = sum(session_forks.get(sid, 0) for sid, _, _ in sessions)
+    branch_items = [f"{r.name}:{b}" for r in ws.repos for b in r.extra_branches]
+    child_ws = list(ws.fork_workspaces)
+    total = ai_forks + len(branch_items) + len(child_ws)
+    parts: list[str] = []
+    if ai_forks:
+        parts.append(f"{ai_forks} AI fork{'s' if ai_forks != 1 else ''}")
+    if branch_items:
+        preview = ", ".join(branch_items[:2]) + ("…" if len(branch_items) > 2 else "")
+        parts.append(f"{len(branch_items)} branch{'es' if len(branch_items) != 1 else ''} ({preview})")
+    if child_ws:
+        parts.append(f"ws: {', '.join(child_ws[:2])}")
+    return total, parts
+
+
 def detect_current_workspace(root: Path, cwd: Path | None = None) -> str | None:
     try:
         rel = (cwd or Path.cwd()).resolve().relative_to(root.resolve())
@@ -883,6 +944,7 @@ def match_repo_prs(
 def detail_targets(
     ws: WorkspaceItem,
     sessions: list[tuple[str, str, str]] | None = None,
+    session_forks: dict[str, int] | None = None,
 ) -> list[tuple[str, str, Path | str, bool]]:
     """Return grouped selectable (group, label, action_or_path, is_dirty) items for the right pane.
 
@@ -914,7 +976,9 @@ def detail_targets(
         pass
 
     for sid, s_date, s_sum in sessions or []:
-        targets.append(("sessions", f"{s_date}  {s_sum}  ({sid[:8]})", f"RESUME:{sid}:{ws.path}", False))
+        n_forks = (session_forks or {}).get(sid, 0)
+        fork_tag = f" [{n_forks} fork{'s' if n_forks != 1 else ''}]" if n_forks else ""
+        targets.append(("sessions", f"{s_date}  {s_sum}{fork_tag}  ({sid[:8]})", f"RESUME:{sid}:{ws.path}", False))
 
     return targets
 
@@ -938,6 +1002,7 @@ class WorkspaceTUI:
         self.size_cache: dict[str, int] = {}
         self.marked: set[str] = set()
         self.sessions_by_ws: dict[str, list[tuple[str, str, str]]] = {}
+        self.session_forks: dict[str, int] = {}
         self.status_msg = ""
         self.chosen_path: Path | None = None
         self._prev_osc8_spans: list[tuple[int, int, int]] = []
@@ -945,6 +1010,7 @@ class WorkspaceTUI:
     def reload(self, keep_name: str | None = None) -> None:
         self.all_items = scan_workspaces(self.root)
         self.sessions_by_ws = load_recent_sessions(self.root)
+        self.session_forks = load_session_forks(self.sessions_by_ws)
         self.apply_filter(keep_name=keep_name)
 
     def _get_size(self, ws: WorkspaceItem) -> int:
@@ -1390,23 +1456,29 @@ class WorkspaceTUI:
                 sz_str = format_size(self._get_size(ws))
                 _safe_addnstr(stdscr, y, rx, f"Updated: {ws.display_date:<12} Size:  {sz_str}", rw)
                 y += 1
-                if ws.phase or ws.plan.exists:
+                ws_sessions = self.sessions_by_ws.get(ws.name, [])
+                fork_count, fork_parts = detect_fork_detours(ws, ws_sessions, self.session_forks)
+                if ws.phase or ws.plan.exists or fork_count:
                     ph_lbl = ws.phase or ("plan" if ws.plan.exists else "spec")
                     bar = render_progress_bar(ws.plan.done, ws.plan.total) if ws.plan.exists else ""
                     cnt = f" {ws.plan.done}/{ws.plan.total}" if ws.plan.exists else ""
                     det = f" · {ws.plan.detours} detour{'s' if ws.plan.detours != 1 else ''}" if ws.plan.detours else ""
-                    spec_tag = "" if ws.has_spec else " (no SPEC.md)"
+                    frk = f" · {fork_count} fork{'s' if fork_count != 1 else ''}" if fork_count else ""
+                    spec_tag = "" if (ws.has_spec or not ws.plan.exists) else " (no SPEC.md)"
                     _safe_addnstr(
                         stdscr,
                         y,
                         rx,
-                        f"Phase:   {ph_lbl:<8} {bar}{cnt}{det}{spec_tag}",
+                        f"Phase:   {ph_lbl:<8} {bar}{cnt}{det}{frk}{spec_tag}",
                         rw,
                         curses.color_pair(1) if ws.plan.total and ws.plan.done == ws.plan.total else curses.color_pair(2),
                     )
                     y += 1
                     if ws.plan.next_task:
                         _safe_addnstr(stdscr, y, rx, f"Next:    {ws.plan.next_task}", rw, curses.A_DIM)
+                        y += 1
+                    if fork_parts:
+                        _safe_addnstr(stdscr, y, rx, f"Forks:   {' · '.join(fork_parts)}", rw, curses.color_pair(3))
                         y += 1
                 jira_keys = extract_jira_keys(ws)
                 if jira_keys:
@@ -1459,7 +1531,7 @@ class WorkspaceTUI:
                 _safe_addnstr(stdscr, y, rx, f"Path:    {ws.path}", rw, curses.A_DIM)
                 y += 2
 
-                targets = detail_targets(ws, self.sessions_by_ws.get(ws.name, []))
+                targets = detail_targets(ws, ws_sessions, self.session_forks)
                 if targets:
                     self.detail_selected = max(0, min(self.detail_selected, len(targets) - 1))
                 else:

@@ -11,6 +11,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1415,10 +1416,10 @@ class WorkspaceTUI:
     def _edit_doc(self, stdscr: Any, ws: WorkspaceItem, filename: str) -> None:
         scaffold_factory_docs(ws.path, name=ws.name, description=ws.description, jira_keys=extract_jira_keys(ws))
         doc_path = ws.path / filename
-        editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi") or "vi"
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or shutil.which("vim") or shutil.which("vi") or "vi"
         curses.endwin()
         try:
-            subprocess.run([editor, str(doc_path)], check=False)
+            subprocess.run(shlex.split(editor) + [str(doc_path)], check=False)
         finally:
             stdscr.refresh()
             curses.doupdate()

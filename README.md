@@ -1,0 +1,81 @@
+# workspace-manager (`ws`)
+
+Zero-dependency Python 3 terminal UI & CLI for managing feature-scoped multi-repo workspaces under `~/workspace/<feature>/<repo>`, paired with a Copilot CLI skill (`feature-workspace`) so AI sessions automatically keep `workspace.json` metadata up to date.
+
+## Features
+
+- **Split-pane TUI (`ws`)** — filter by name (`/`), state (`f`), owner (`o`), or non-repo dirs (`a`), and `cd` directly into any workspace or subdirectory (`Enter`).
+- **Grouped right pane (`Tab`)** — browse **Git Repos** (with right-aligned clickable PR links & live status), **Logs**, **Directories**, and **AI Sessions** (hit `Enter` on any session to resume it in Copilot CLI).
+- **Clickable OSC 8 links** — short clickable PR (`#42`) and Jira (`DEMO7-101`) hyperlinks that work natively over SSH (`Ctrl+Click` / `Cmd+Click`), plus `[p]` to copy URLs via OSC 52.
+- **Live PR sync (`[u]` / `ws sync`)** — queries `gh` to populate PR URLs & `OPEN`/`DRAFT`/`MERGED` states and auto-marks workspaces `merged` once all PRs are merged.
+- **Safe cleanup (`[c]` / `[C]` / `ws clean --merged`)** — checks `git status`, stashes, disk usage, and `gh` PR status before deleting anything.
+- **Quick log viewer (`[L]`)** — opens the newest file in `<feature>/logs/` with `less +F`.
+
+## Install
+
+Requires Python 3.10+ (`curses` stdlib) and `git` (`gh` optional for PR sync/cleanup).
+
+```bash
+git clone git@github.com:morapet/workspace-manager.git ~/workspace/tools/ws
+~/workspace/tools/ws/install.sh
+source ~/.bashrc
+```
+
+## Usage
+
+```bash
+ws                                        # launch interactive TUI
+ws cd <partial-name>                      # jump directly to a workspace
+ws new <name> -d "desc" --clone <git-url> # scaffold workspace + logs/ + workspace.json
+ws sync [name]                            # sync PR URLs & merge states via gh
+ws list [--state active] [--size] [--json]
+ws resume <partial-name>                  # cd + resume latest Copilot CLI session
+ws clean --merged                         # interactive safe cleanup of merged workspaces
+```
+
+### TUI Keybindings
+
+| Key | Action |
+|---|---|
+| `j` / `k` / `↑` / `↓` | Move selection |
+| `Tab` / `→` / `←` | Switch focus between workspace list and right pane |
+| `Enter` | `cd` into selected workspace / repo / dir, or resume selected AI session |
+| `/` | Live search |
+| `f` / `o` / `a` | Filter by state / owner (`me`/`ai`) / toggle non-repo dirs |
+| `u` | Sync PR URLs & statuses via `gh` |
+| `p` | Copy/open PR URL (OSC 52 over SSH) |
+| `R` | Resume Copilot CLI session |
+| `L` | Tail newest file in `logs/` (`less +F`) |
+| `d` | Show disk usage column |
+| `n` / `e` / `s` | New workspace / edit `workspace.json` / cycle state |
+| `c` / `C` | Safe cleanup selected workspace / batch-clean `merged` workspaces |
+| `q` | Quit |
+
+## Configuration
+
+| Env var | Default | Description |
+|---|---|---|
+| `WS_ROOT` | `~/workspace` | Root directory for feature workspaces |
+| `WS_JIRA_URL` | `https://jira.example.com` | Base URL for clickable Jira keys |
+
+## `workspace.json` Schema
+
+Each feature directory stores its metadata at `~/workspace/<feature>/workspace.json` (maintained automatically by the included `skills/feature-workspace/SKILL.md` Copilot skill):
+
+```json
+{
+  "description": "Short summary of what this workspace is for",
+  "created_by": "ai",
+  "state": "active",
+  "prs": ["https://github.example.com/org/repo/pull/123"],
+  "pr_states": {},
+  "created_at": "2026-12-11T00:00:00Z",
+  "updated_at": "2026-12-11T00:00:00Z"
+}
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s ~/workspace/tools/ws -v
+```

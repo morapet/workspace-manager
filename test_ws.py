@@ -1,0 +1,148 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import ws
+
+
+class TestWs(unittest.TestCase):
+    def test_validate_feature_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(ws.validate_feature_name("my-feat", root=root), (root / "my-feat").resolve())
+            for bad in ("", ".", "..", "a/b", "../escape", ".hidden", "_shared"):
+                with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                    ws.validate_feature_name(bad, root=root)
+
+    def test_normalize_repo_name(self):
+        cases = {
+            "https://github.com/org/DEMO7-TaskService.git": "task-service",
+            "git@github.com:org/DEMO7-TaskService-Facade.git": "task-service-facade",
+            "DEMO7-CacheClient-CPP": "cache-client-cpp",
+            "my_cool_repo": "my-cool-repo",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(ws.normalize_repo_name(raw), expected)
+
+    def test_create_scan_and_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = ws.create_workspace("feat-alpha", description="First feature", owner="ai", state="active", root=root)
+            self.assertTrue((p / "logs").is_dir())
+            self.assertTrue((p / "workspace.json").is_file())
+
+            # Create an untracked dir with a git repo
+            legacy = root / "legacy-work"
+            repo = legacy / "demo-repo"
+            repo.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+            # Ignored _shared dir
+            (root / "_shared").mkdir()
+
+            items = ws.scan_workspaces(root)
+            names = [i.name for i in items]
+            self.assertEqual(names, ["feat-alpha", "legacy-work"])
+            self.assertEqual(items[0].state, "active")
+            self.assertEqual(items[0].created_by, "ai")
+            self.assertEqual(items[1].state, "untracked")
+            self.assertEqual(len(items[1].repos), 1)
+
+            # Edit manifest
+            ws.save_manifest(p, description="Updated", created_by="human", state="review", prs=["#42"])
+            mf = json.loads((p / "workspace.json").read_text())
+            self.assertEqual(mf["state"], "review")
+            self.assertEqual(mf["created_by"], "human")
+            self.assertEqual(mf["prs"], ["#42"])
+
+    def test_detail_targets_order_and_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = ws.create_workspace("multi", description="Multi repo", root=root)
+            repo = p / "task-service"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (p / "notes").mkdir()
+
+            items = ws.scan_workspaces(root)
+            sessions = [("abcdef12-3456", "2026-12-11", "Fix cache bug")]
+            targets = ws.detail_targets(items[0], sessions=sessions)
+            groups = [t[0] for t in targets]
+            actions = [t[2] for t in targets]
+            self.assertEqual(groups, ["repos", "logs", "dirs", "sessions"])
+            self.assertEqual(actions, [repo, p / "logs", p / "notes", f"RESUME:abcdef12-3456:{p}"])
+
+    def test_resolve_pr_link(self):
+        repos = [
+            ws.RepoInfo(
+                name="build",
+                path=Path("/tmp/build"),
+                remote_slug="example-org/DEMO7-Build",
+                remote_host="github.example.com",
+            )
+        ]
+        self.assertEqual(
+            ws.resolve_pr_link("https://github.example.com/example-org/DEMO7-Build/pull/42", repos),
+            ("DEMO7-Build#42", "https://github.example.com/example-org/DEMO7-Build/pull/42"),
+        )
+        self.assertEqual(
+            ws.resolve_pr_link("example-org/DEMO7-Build#42", repos),
+            ("DEMO7-Build#42", "https://github.example.com/example-org/DEMO7-Build/pull/42"),
+        )
+        self.assertEqual(
+            ws.resolve_pr_link("#42", repos),
+            ("#42", "https://github.example.com/example-org/DEMO7-Build/pull/42"),
+        )
+
+    def test_extract_jira_keys(self):
+        item = ws.WorkspaceItem(
+            name="demo7-101-cache-client",
+            path=Path("/tmp/x"),
+            kind="feature",
+            description="Fixes DEMO7-102 and DEMO7QA-103 (dup demo7-101)",
+            repos=[ws.RepoInfo(name="a", path=Path("/tmp/x/a"), branch="fix/DATA-104-queue")],
+        )
+        self.assertEqual(ws.extract_jira_keys(item), ["DEMO7-101", "DEMO7-102", "DEMO7QA-103", "DATA-104"])
+
+    def test_find_latest_log_and_format_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            self.assertIsNone(ws.find_latest_log(p))
+            logs = p / "logs"
+            logs.mkdir()
+            f1 = logs / "old.log"
+            f2 = logs / "new.log"
+            f1.write_text("old")
+            f2.write_text("new")
+            import os
+            os.utime(f1, (1000, 1000))
+            os.utime(f2, (2000, 2000))
+            self.assertEqual(ws.find_latest_log(p), f2)
+        self.assertEqual(ws.format_size(512), "512B")
+        self.assertEqual(ws.format_size(2 * 1024 * 1024), "2M")
+        self.assertEqual(ws.format_size(int(1.5 * 1024**3)), "1.5G")
+
+    def test_match_repo_prs(self):
+        r1 = ws.RepoInfo(name="build", path=Path("/tmp/ws/build"), remote_slug="example-org/DEMO7-Build", remote_host="github.example.com")
+        r2 = ws.RepoInfo(name="package-store", path=Path("/tmp/ws/package-store"), remote_slug="example-org/package-store", remote_host="github.example.com")
+        item = ws.WorkspaceItem(
+            name="ci",
+            path=Path("/tmp/ws"),
+            kind="feature",
+            repos=[r1, r2],
+            prs=[
+                "https://github.example.com/example-org/DEMO7-Build/pull/42",
+                "https://github.example.com/example-org/other/pull/99",
+            ],
+            pr_states={"https://github.example.com/example-org/DEMO7-Build/pull/42": "DRAFT"},
+        )
+        by_repo, unmatched = ws.match_repo_prs(item)
+        self.assertEqual(by_repo, {r1.path: [("#42", "https://github.example.com/example-org/DEMO7-Build/pull/42", "DRAFT")]})
+        self.assertEqual(len(unmatched), 1)
+        self.assertEqual(unmatched[0][0], "other#99")
+
+
+if __name__ == "__main__":
+    unittest.main()

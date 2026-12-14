@@ -296,6 +296,58 @@ class TestWs(unittest.TestCase):
             tui.apply_filter()
             self.assertEqual([w.name for w in tui.filtered], ["old-feat"])
 
+    def test_reopen_archived_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            # Create a bare remote repo to clone from
+            remote = Path(tmp) / "remotes" / "DEMO7-TaskService.git"
+            remote.mkdir(parents=True)
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+
+            # Seed an initial commit via a temporary clone
+            seed_clone = Path(tmp) / "task-service"
+            subprocess.run(["git", "clone", str(remote), str(seed_clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed_clone), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(seed_clone), "config", "user.name", "Test"], check=True)
+            (seed_clone / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed_clone), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(seed_clone), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed_clone), "push", "origin", "HEAD"], check=True, capture_output=True)
+
+            # Save a shared graphify base for task-service
+            (seed_clone / "graphify-out").mkdir()
+            (seed_clone / "graphify-out" / "graph.json").write_text('{"nodes": []}', encoding="utf-8")
+            ws.save_graphify_base(seed_clone, root=root)
+
+            # Create live feature workspace with a clone of remote + docs
+            feat = root / "reopen-me"
+            feat.mkdir(parents=True)
+            subprocess.run(["git", "clone", str(remote), str(feat / "task-service")], check=True, capture_output=True)
+            (feat / "workspace.json").write_text('{"state": "merged", "description": "Done"}\n', encoding="utf-8")
+            (feat / "SPEC.md").write_text("# Spec\n", encoding="utf-8")
+            (feat / "PLAN.md").write_text("# Plan\n- [x] Done\n", encoding="utf-8")
+
+            arch_dir, _ = ws.archive_and_delete_workspace("reopen-me", root=root)
+            self.assertFalse(feat.exists())
+            archived_mf = json.loads((arch_dir / "workspace.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(archived_mf["archived_repos"]), 1)
+            self.assertEqual(archived_mf["archived_repos"][0]["name"], "task-service")
+
+            # Now re-open it
+            restored, cloned, seeded, warns = ws.reopen_archived_workspace("reopen-me", root=root)
+            self.assertEqual(restored, feat)
+            self.assertTrue((feat / "SPEC.md").is_file())
+            self.assertTrue((feat / "PLAN.md").is_file())
+            self.assertTrue((feat / "logs").is_dir())
+            self.assertEqual(cloned, ["task-service"])
+            self.assertEqual(seeded, ["task-service"])
+            self.assertEqual(warns, [])
+            self.assertTrue((feat / "task-service" / "graphify-out" / "graph.json").is_file())
+            self.assertFalse(arch_dir.exists())
+            live_mf = json.loads((feat / "workspace.json").read_text(encoding="utf-8"))
+            self.assertEqual(live_mf["state"], "active")
+            self.assertIn("reopened_at", live_mf)
+
 
 if __name__ == "__main__":
     unittest.main()

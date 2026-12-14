@@ -616,6 +616,7 @@ def archive_and_delete_workspace(
     if archive:
         dest = base / "_shared" / "archive" / "workspaces" / ws_name
         files_to_copy: list[tuple[Path, Path]] = []
+        archived_repos: list[dict[str, str]] = []
         for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
             if entry.is_symlink():
                 continue
@@ -627,8 +628,18 @@ def archive_and_delete_workspace(
                     except OSError:
                         pass
             elif entry.is_dir():
-                # Skip git repos, logs, hidden dirs, and build/dependency trees
-                if entry.name == "logs" or entry.name.startswith(".") or (entry / ".git").exists():
+                if (entry / ".git").exists():
+                    rinfo = inspect_git_repo(entry)
+                    remote_url = _run_git(entry, ["remote", "get-url", "origin"])
+                    if remote_url:
+                        archived_repos.append({
+                            "name": rinfo.name,
+                            "remote_url": remote_url,
+                            "branch": rinfo.branch,
+                        })
+                    continue
+                # Skip logs, hidden dirs, and build/dependency trees
+                if entry.name == "logs" or entry.name.startswith("."):
                     continue
                 if entry.name.lower() == "docs" or entry.name.lower().startswith("notes"):
                     for sub in entry.rglob("*"):
@@ -639,27 +650,111 @@ def archive_and_delete_workspace(
                             except OSError:
                                 pass
 
-        if files_to_copy:
+        if files_to_copy or archived_repos:
             dest.mkdir(parents=True, exist_ok=True)
             for src_f, dst_f in files_to_copy:
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_f, dst_f)
                 copied += 1
             mf_path = dest / "workspace.json"
+            data: dict[str, Any] = {}
             if mf_path.is_file():
                 try:
-                    data = json.loads(mf_path.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        data.setdefault("final_state", data.get("state", ""))
-                        data["state"] = "archived"
-                        data["archived_at"] = utc_now_iso()
-                        mf_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    loaded = json.loads(mf_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
                 except (OSError, json.JSONDecodeError):
-                    pass
+                    data = {}
+            data.setdefault("final_state", data.get("state", ""))
+            data["state"] = "archived"
+            data["archived_at"] = utc_now_iso()
+            if archived_repos:
+                data["archived_repos"] = archived_repos
+            try:
+                mf_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass
             archive_dir = dest
 
     shutil.rmtree(target)
     return archive_dir, copied
+
+
+def reopen_archived_workspace(
+    ws_name: str,
+    root: Path | None = None,
+    *,
+    clone_repos: bool = True,
+    seed_graphify: bool = True,
+) -> tuple[Path, list[str], list[str], list[str]]:
+    """Restore an archived workspace from _shared/archive/workspaces/<name>/ back to ~/workspace/<name>/."""
+    base = (root or workspace_root()).resolve()
+    target = validate_feature_name(ws_name, root=base)
+    arch_dir = base / "_shared" / "archive" / "workspaces" / ws_name
+    if not arch_dir.is_dir():
+        raise ValueError(f"Archived workspace not found: {arch_dir}")
+    if target.exists():
+        raise ValueError(f"Live workspace already exists: {target}")
+
+    shutil.copytree(arch_dir, target)
+    (target / "logs").mkdir(exist_ok=True)
+
+    mf_path = target / "workspace.json"
+    data: dict[str, Any] = {}
+    if mf_path.is_file():
+        try:
+            loaded = json.loads(mf_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            data = {}
+    data["state"] = "active"
+    now = utc_now_iso()
+    data["reopened_at"] = now
+    data["updated_at"] = now
+    mf_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    cloned: list[str] = []
+    seeded: list[str] = []
+    warnings: list[str] = []
+
+    raw_repos = data.get("archived_repos") or []
+    if clone_repos and isinstance(raw_repos, list):
+        for entry in raw_repos:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("remote_url") or "").strip()
+            if not url:
+                continue
+            rname = str(entry.get("name") or "").strip() or normalize_repo_name(url)
+            if "/" in rname or "\\" in rname or rname in ("", ".", ".."):
+                rname = normalize_repo_name(url)
+            dest_repo = target / rname
+            res = subprocess.run(
+                ["git", "clone", url, str(dest_repo)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                warnings.append(f"clone failed for {rname}: {(res.stderr or res.stdout).strip()[:80]}")
+                continue
+            cloned.append(rname)
+            branch = str(entry.get("branch") or "").strip()
+            if branch and branch not in ("main", "master", "HEAD", "(detached)"):
+                chk = subprocess.run(
+                    ["git", "-C", str(dest_repo), "checkout", branch],
+                    capture_output=True,
+                    text=True,
+                )
+                if chk.returncode != 0:
+                    warnings.append(f"{rname}: branch '{branch}' unavailable, kept default branch")
+            if seed_graphify:
+                ok, _ = seed_graphify_repo(dest_repo, root=base)
+                if ok:
+                    seeded.append(rname)
+
+    shutil.rmtree(arch_dir)
+    return target, cloned, seeded, warnings
 
 
 def check_cleanup_safety(ws: WorkspaceItem) -> tuple[bool, list[str]]:
@@ -1891,6 +1986,71 @@ class WorkspaceTUI:
         self.reload(keep_name=ws.name)
         self.status_msg = f"Updated {filename}"
 
+    def _modal_reopen(self, stdscr: Any, ws: WorkspaceItem) -> bool:
+        if ws.kind != "archived":
+            self.status_msg = f"'{ws.name}' is not archived (press [A] to browse archived workspaces)"
+            return False
+        mf = load_manifest(ws.path)
+        raw_repos = mf.get("archived_repos") or []
+        repo_lines = [
+            f"  • {r.get('name', '?')} ({r.get('branch', '')}) <- {r.get('remote_url', '')}"
+            for r in raw_repos if isinstance(r, dict) and r.get("remote_url")
+        ]
+        while True:
+            h, w = stdscr.getmaxyx()
+            box_w = min(w - 4, 82)
+            box_h = min(h - 4, 10 + max(1, len(repo_lines)))
+            top = max(1, (h - box_h) // 2)
+            left = max(1, (w - box_w) // 2)
+            for row in range(top, top + box_h):
+                _safe_addnstr(stdscr, row, left, " " * box_w, box_w, curses.A_NORMAL)
+            _safe_addnstr(
+                stdscr, top, left,
+                f" Re-open archived workspace: {ws.name} ".ljust(box_w),
+                box_w, curses.color_pair(1) | curses.A_BOLD,
+            )
+            r = top + 2
+            _safe_addnstr(stdscr, r, left + 2, f"Restore docs -> {self.root / ws.name} (state -> active)", box_w - 4, curses.A_BOLD)
+            r += 1
+            if repo_lines:
+                _safe_addnstr(stdscr, r, left + 2, f"Recorded repos to re-clone & seed graphify ({len(repo_lines)}):", box_w - 4, curses.color_pair(2))
+                r += 1
+                for rl in repo_lines[: max(1, box_h - 7)]:
+                    _safe_addnstr(stdscr, r, left + 2, rl, box_w - 4, curses.A_DIM)
+                    r += 1
+            else:
+                _safe_addnstr(stdscr, r, left + 2, "No recorded repo URLs — will restore docs & logs/ only.", box_w - 4, curses.A_DIM)
+                r += 1
+            _safe_addnstr(
+                stdscr, top + box_h - 2, left + 2,
+                "[y] Re-open + clone repos   [d] Docs only (no clone)   [Esc] Cancel",
+                box_w - 4, curses.color_pair(3) | curses.A_BOLD,
+            )
+            stdscr.refresh()
+            ch = stdscr.getch()
+            if ch in (27, ord("n"), ord("N"), ord("q")):
+                return False
+            if ch in (ord("y"), ord("Y"), ord("d"), ord("D")):
+                clone = ch in (ord("y"), ord("Y"))
+                self.status_msg = f"Re-opening {ws.name}{' (cloning repos...)' if clone else ''}..."
+                self._draw(stdscr)
+                try:
+                    _, cloned, seeded, warns = reopen_archived_workspace(
+                        ws.name, root=self.root, clone_repos=clone, seed_graphify=True
+                    )
+                    parts = [f"Re-opened {ws.name}"]
+                    if cloned:
+                        parts.append(f"cloned: {', '.join(cloned)}")
+                    if seeded:
+                        parts.append(f"graphify+: {', '.join(seeded)}")
+                    if warns:
+                        parts.append(f"warn: {warns[0]}")
+                    self.status_msg = " · ".join(parts)
+                    return True
+                except Exception as exc:
+                    self.status_msg = f"Re-open failed: {exc}"
+                    return False
+
     def _modal_factory(self, stdscr: Any, ws: WorkspaceItem) -> str | None:
         cur_phase = ws.phase if ws.phase in [s[0] for s in FACTORY_STAGES] else "spec"
         sel = [s[0] for s in FACTORY_STAGES].index(cur_phase)
@@ -2147,6 +2307,10 @@ class WorkspaceTUI:
                 cur = self.current()
                 if cur:
                     self._open_latest_log(stdscr, cur)
+            elif ch == ord("U"):
+                cur = self.current()
+                if cur and self._modal_reopen(stdscr, cur):
+                    self.reload(keep_name=cur.name)
             elif ch == ord("K"):
                 cur = self.current()
                 if cur:
@@ -2458,6 +2622,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--merged", action="store_true", help="Target all workspaces in merged state")
     p_clean.add_argument("--no-archive", action="store_true", help="Delete without archiving docs to _shared/archive/")
 
+    p_reopen = sub.add_parser("reopen", help="Re-open an archived workspace (restore docs + re-clone & seed graphify)")
+    p_reopen.add_argument("name", help="Archived workspace name")
+    p_reopen.add_argument("--no-clone", action="store_true", help="Restore docs only without re-cloning repos")
+
     p_new = sub.add_parser("new", help="Create a new feature workspace")
     p_new.add_argument("name")
     p_new.add_argument("-d", "--description", default="")
@@ -2628,6 +2796,24 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"ws: no Copilot sessions found for '{ws_item.name}'\n")
             return 1
         emit_action(f"RESUME:{sessions[0][0]}:{ws_item.path}", args.cd_fd)
+        return 0
+
+    if args.cmd == "reopen":
+        try:
+            target, cloned, seeded, warns = reopen_archived_workspace(
+                args.name, root=root, clone_repos=not args.no_clone, seed_graphify=True
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"ws: {exc}\n")
+            return 1
+        print(f"Re-opened {target}")
+        if cloned:
+            print(f"  Cloned:   {', '.join(cloned)}")
+        if seeded:
+            print(f"  Graphify: seeded {', '.join(seeded)}")
+        for w_msg in warns:
+            print(f"  Warning:  {w_msg}")
+        emit_cd_path(target, args.cd_fd)
         return 0
 
     if args.cmd == "clean":

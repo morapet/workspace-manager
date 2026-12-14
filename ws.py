@@ -676,7 +676,14 @@ def archive_and_delete_workspace(
                 pass
             archive_dir = dest
 
-    shutil.rmtree(target)
+    def _on_rm_error(func: Any, path: str, _exc: Any) -> None:
+        try:
+            os.chmod(path, 0o700)
+            func(path)
+        except OSError:
+            raise
+
+    shutil.rmtree(target, onerror=_on_rm_error)
     return archive_dir, copied
 
 
@@ -1505,7 +1512,7 @@ class WorkspaceTUI:
                     win,
                     prompt_y,
                     2,
-                    f"Archive docs & DELETE '{ws.name}' — type name + Enter (Esc cancel):",
+                    f"Archive docs & DELETE '{ws.name}' — type 'yes' + Enter (Esc cancel):",
                     box_w - 4,
                     curses.A_BOLD,
                 )
@@ -1516,9 +1523,14 @@ class WorkspaceTUI:
                 if ch == 27:
                     return False
                 elif ch in (10, 13, curses.KEY_ENTER):
-                    if typed == ws.name:
-                        archive_and_delete_workspace(ws.name, root=self.root)
-                        return True
+                    if typed.strip().lower() == "yes":
+                        try:
+                            archive_and_delete_workspace(ws.name, root=self.root)
+                            return True
+                        except Exception as exc:
+                            self.status_msg = f"Archive/delete failed for {ws.name}: {exc}"
+                            return False
+                    self.status_msg = "Cancelled (did not type 'yes')"
                     return False
                 elif ch in (curses.KEY_BACKSPACE, 127, 8):
                     typed = typed[:-1]
@@ -1621,7 +1633,7 @@ class WorkspaceTUI:
                 for i, ln in enumerate(lines[:max_lines]):
                     _safe_addnstr(win, 2 + i, 2, ln, box_w - 4)
                 prompt_y = 3 + max_lines
-                _safe_addnstr(win, prompt_y, 2, "Type 'DELETE' + Enter to confirm (Esc to cancel):", box_w - 4, curses.A_BOLD)
+                _safe_addnstr(win, prompt_y, 2, "Archive docs & DELETE — type 'yes' + Enter (Esc to cancel):", box_w - 4, curses.A_BOLD)
                 _safe_addnstr(win, prompt_y + 1, 3, typed.ljust(box_w - 6), box_w - 6, curses.A_REVERSE)
                 win.refresh()
 
@@ -1629,14 +1641,19 @@ class WorkspaceTUI:
                 if ch == 27:
                     return 0
                 elif ch in (10, 13, curses.KEY_ENTER):
-                    if typed == "DELETE":
+                    if typed.strip().lower() == "yes":
                         deleted = 0
                         for ws in targets:
-                            archive_and_delete_workspace(ws.name, root=self.root)
-                            self.marked.discard(ws.name)
-                            self.size_cache.pop(ws.name, None)
-                            deleted += 1
+                            try:
+                                archive_and_delete_workspace(ws.name, root=self.root)
+                                self.marked.discard(ws.name)
+                                self.size_cache.pop(ws.name, None)
+                                deleted += 1
+                            except Exception as exc:
+                                self.status_msg = f"Failed on {ws.name}: {exc}"
+                                break
                         return deleted
+                    self.status_msg = "Cancelled (did not type 'yes')"
                     return 0
                 elif ch in (curses.KEY_BACKSPACE, 127, 8):
                     typed = typed[:-1]

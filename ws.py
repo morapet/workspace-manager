@@ -111,7 +111,10 @@ def normalize_repo_name(url_or_name: str) -> str:
     raw = re.split(r"[/:]", raw)[-1]
     if raw.endswith(".git"):
         raw = raw[:-4]
-    raw = re.sub(r"^[Dd][Ee][Mm][Oo]7[-_]", "", raw)
+    for prefix in os.environ.get("WS_REPO_PREFIXES", "").split(","):
+        prefix = prefix.strip()
+        if prefix:
+            raw = re.sub(rf"^{re.escape(prefix)}[-_]", "", raw, flags=re.IGNORECASE)
     # Split CamelCase boundaries (e.g. TaskService -> Task-Service)
     raw = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", raw)
     raw = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", raw)
@@ -942,16 +945,16 @@ def create_workspace(
 
 
 def jira_base_url() -> str:
-    return os.environ.get("WS_JIRA_URL", "https://jira.example.com").rstrip("/")
+    return os.environ.get("WS_JIRA_URL", "").strip().rstrip("/")
 
 
 def extract_jira_keys(ws: WorkspaceItem) -> list[str]:
-    """Detect Jira issue keys (e.g. DEMO7-101, DEMO7QA-103, DATA-104) from workspace metadata/branches."""
+    """Detect Jira issue keys from workspace metadata and branches."""
     sources = [ws.name, ws.description, *(r.branch for r in ws.repos)]
     found: list[str] = []
     seen: set[str] = set()
     for text in sources:
-        for m in re.finditer(r"(?<![A-Za-z0-9])(DEMO7(?:QA)?-\d+|DATA-\d+)(?![A-Za-z0-9])", text, re.IGNORECASE):
+        for m in re.finditer(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]*-\d+)(?![A-Za-z0-9])", text, re.IGNORECASE):
             key = m.group(1).upper()
             if key not in seen:
                 seen.add(key)
@@ -1813,8 +1816,11 @@ class WorkspaceTUI:
                         if sep:
                             _safe_addnstr(stdscr, y, cx, sep, rx + rw - cx)
                             cx += len(sep)
-                        _safe_addnstr(stdscr, y, cx, " " * len(jkey), rx + rw - cx)
-                        osc8_links.append((y, cx, jkey, f"{jbase}/browse/{jkey}"))
+                        if jbase:
+                            _safe_addnstr(stdscr, y, cx, " " * len(jkey), rx + rw - cx)
+                            osc8_links.append((y, cx, jkey, f"{jbase}/browse/{jkey}"))
+                        else:
+                            _safe_addnstr(stdscr, y, cx, jkey, rx + rw - cx)
                         cx += len(jkey)
                     y += 1
                 repo_prs_map, unmatched_prs = match_repo_prs(ws)

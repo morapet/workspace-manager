@@ -1,8 +1,10 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import ws
 
@@ -23,8 +25,22 @@ class TestWs(unittest.TestCase):
             "DEMO7-CacheClient-CPP": "cache-client-cpp",
             "my_cool_repo": "my-cool-repo",
         }
-        for raw, expected in cases.items():
-            self.assertEqual(ws.normalize_repo_name(raw), expected)
+        with patch.dict(os.environ, {"WS_REPO_PREFIXES": "DEMO7"}):
+            for raw, expected in cases.items():
+                self.assertEqual(ws.normalize_repo_name(raw), expected)
+
+    def test_normalize_repo_prefix_configuration(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ws.normalize_repo_name("DEMO7-TaskService"), "demo7-task-service")
+        with patch.dict(os.environ, {"WS_REPO_PREFIXES": "ACME, DEMO7"}):
+            self.assertEqual(ws.normalize_repo_name("demo7-TaskService"), "task-service")
+            self.assertEqual(ws.normalize_repo_name("ACME_CacheClient"), "cache-client")
+
+    def test_jira_url_requires_configuration(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ws.jira_base_url(), "")
+        with patch.dict(os.environ, {"WS_JIRA_URL": " https://jira.example.com/ "}):
+            self.assertEqual(ws.jira_base_url(), "https://jira.example.com")
 
     def test_create_scan_and_edit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,6 +121,15 @@ class TestWs(unittest.TestCase):
             repos=[ws.RepoInfo(name="a", path=Path("/tmp/x/a"), branch="fix/DATA-104-queue")],
         )
         self.assertEqual(ws.extract_jira_keys(item), ["DEMO7-101", "DEMO7-102", "DEMO7QA-103", "DATA-104"])
+
+    def test_extract_generic_jira_keys(self):
+        item = ws.WorkspaceItem(
+            name="app-12-cache",
+            path=Path("/unused"),
+            kind="feature",
+            description="APP-12, OPS2-34, X-5; reject 123-4 and APP-12suffix",
+        )
+        self.assertEqual(ws.extract_jira_keys(item), ["APP-12", "OPS2-34", "X-5"])
 
     def test_find_latest_log_and_format_size(self):
         with tempfile.TemporaryDirectory() as tmp:

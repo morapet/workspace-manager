@@ -10,8 +10,8 @@ description: Manage local feature workspaces and repository checkouts. Use befor
 - Start every feature under `~/workspace/` , regardless of the current directory. Use `~/workspace/<feature-name>/` as the feature root.
 - Choose a short, descriptive feature directory name, using an issue identifier when available. Keep it a single path component; reject empty names, `.` and `..`, path separators, and names escaping the workspace root.
 - Clone each required repository into its own directory under the feature root: `~/workspace/<feature-name>/<repo-name>/`.
-- Always normalize local clone directory names to lowercase kebab-case without project or organization prefixes such as `DEMO7-`. Split CamelCase words before lowercasing: `DEMO7-TaskService` becomes `task-service`.
-- Use the normalized name as the explicit destination of `git clone`, for example `git clone <DEMO7-TaskService-url> task-service`. Keep the actual remote repository name and URL unchanged. If normalized names collide within a feature, ask for distinct lowercase, prefix-free names before cloning.
+- Always normalize local clone directory names to lowercase kebab-case. Split CamelCase words before lowercasing: `TaskService` becomes `task-service`. Set `WS_REPO_PREFIXES` to remove optional project or organization prefixes.
+- Use the normalized name as the explicit destination of `git clone`, for example `git clone <TaskService-url> task-service`. Keep the actual remote repository name and URL unchanged. If normalized names collide within a feature, ask for distinct lowercase, prefix-free names before cloning.
 - Multiple repositories may share the same feature root. Different features use independent clones, even when they involve the same repository.
 - Never create or use Git worktrees. Use ordinary, independent `git clone` checkouts and branches instead.
 - Before reusing an existing directory, verify its repository identity, feature branch, and working-tree state. Do not overwrite another feature's work or reset existing changes.

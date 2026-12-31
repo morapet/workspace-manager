@@ -61,7 +61,8 @@ ws clean --merged                         # interactive safe cleanup of merged w
 | Env var | Default | Description |
 |---|---|---|
 | `WS_ROOT` | `~/workspace` | Root directory for feature workspaces |
-| `WS_JIRA_URL` | `https://jira.example.com` | Base URL for clickable Jira keys |
+| `WS_JIRA_URL` | Unset | Your Jira base URL; issue keys display as plain text when unset |
+| `WS_REPO_PREFIXES` | Unset | Comma-separated project prefixes to remove from clone directory names (e.g. `DEMO7,ACME`) |
 
 ## `workspace.json` Schema
 
@@ -72,7 +73,7 @@ Each feature directory stores its metadata at `~/workspace/<feature>/workspace.j
   "description": "Short summary of what this workspace is for",
   "created_by": "ai",
   "state": "active",
-  "prs": ["https://github.example.com/org/repo/pull/123"],
+  "prs": ["https://github.com/example-org/example-repo/pull/123"],
   "pr_states": {},
   "created_at": "2026-12-11T00:00:00Z",
   "updated_at": "2026-12-11T00:00:00Z"
@@ -84,3 +85,8 @@ Each feature directory stores its metadata at `~/workspace/<feature>/workspace.j
 ```bash
 python3 -m unittest discover -s ~/workspace/tools/ws -v
 ```
+
+## License
+
+MIT; see [LICENSE](LICENSE). This local preparation does not establish authorization
+to redistribute the original repository.
